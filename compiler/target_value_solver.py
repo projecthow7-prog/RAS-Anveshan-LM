@@ -1,27 +1,28 @@
 """Production multi-sample MEMIT & Null-Space Target-Value (K, V*) Solver.
 
-Supports unlimited dataset sizes in constant memory without overwriting earlier
-records:
+Supports unlimited dataset sizes in constant host RAM and low GPU VRAM:
 1. Band Residual Optimization (`solve_band_residuals`):
    Optimizes target hidden-state residuals `delta_h` at the end of a layer band
    using Adam + early stopping against real causal-LM cross-entropy loss,
-   strictly masked to target answer/thinking tokens (leaving prompt tokens
-   untouched).
+   strictly masked to target answer/thinking tokens. Uses token-chunked
+   `lm_head` projection + exact chain-rule backward so large vocabularies
+   (e.g., Qwen2.5 151,936 vocab) never materialize multi-GB `[B, T, V]` logits.
 2. Constant-Memory Normal-Equation Accumulation (`accumulate_and_solve_layer`):
-   Sweeps each layer in the band once (no_grad), accumulating joint sufficient
-   statistics across ALL records:
+   Sweeps each layer in the band once (no_grad, skipping `lm_head` completely),
+   accumulating joint sufficient statistics across ALL records:
        S_RK += R^T K
        S_KK += K^T K
        C_0  += K_preserve^T K_preserve
    and solves the closed-form regularized null-space update:
-       Delta_W = S_RK (S_KK + alpha * C_0 + lambda * I)^(-1)
+       Delta_W = S_RK (S_KK + eff_alpha * C_0 + lambda * I)^(-1)
 3. Direct Single-Module Fallback (`solve_for_param`):
    Preserved for subset-routed MoE experts and single-parameter diagnostics.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from dataclasses import dataclass
 import gc
 import math
 from typing import Any, Mapping, Sequence
@@ -45,7 +46,8 @@ class TargetValueSolveConfig:
     max_delta_norm_ratio: float = 0.85
     max_tokens: int = 512
     chunk_stride: int = 384
-    batch_size: int = 8
+    batch_size: int = 4
+    lm_head_chunk_tokens: int = 256
     preserve_alpha: float = 0.15
     ridge_lambda: float = 0.05
     max_exact_in_dim: int = 8192
@@ -63,6 +65,8 @@ class TargetValueSolveConfig:
             raise TargetValueSolveError("max_tokens must be >= 4.")
         if self.batch_size < 1:
             raise TargetValueSolveError("batch_size must be >= 1.")
+        if self.lm_head_chunk_tokens < 16:
+            raise TargetValueSolveError("lm_head_chunk_tokens must be >= 16.")
         if self.preserve_alpha < 0.0 or self.ridge_lambda <= 0.0:
             raise TargetValueSolveError("preserve_alpha must be >= 0 and ridge_lambda > 0.")
 
@@ -201,15 +205,14 @@ def _solve_linear_system_safe(
     a_mat: Any,
     rhs_t: Any,
 ) -> Any:
-    """Solve A @ X = rhs_t safely in float64/float32 with lstsq fallback."""
+    """Solve A @ X = rhs_t safely with lstsq fallback."""
     try:
         sol = torch_mod.linalg.solve(a_mat, rhs_t)
         if bool(torch_mod.isfinite(sol).all().item()):
             return sol
     except Exception:
         pass
-    sol = torch_mod.linalg.lstsq(a_mat, rhs_t).solution
-    return sol
+    return torch_mod.linalg.lstsq(a_mat, rhs_t).solution
 
 
 class TargetValueSolver:
@@ -224,6 +227,30 @@ class TargetValueSolver:
         self.torch = bridge.torch
         self.config = config if config is not None else TargetValueSolveConfig()
         self.config.validate()
+
+    def _can_use_chunked_lm_head(self) -> bool:
+        model = self.bridge.model
+        base = getattr(model, "base_model", None)
+        if base is None or base is model:
+            return False
+        if not hasattr(model, "get_output_embeddings") or model.get_output_embeddings() is None:
+            return False
+        if getattr(model.config, "final_logit_softcapping", None) is not None:
+            return False
+        return True
+
+    def _amp_context(self, dev: str) -> Any:
+        if (
+            dev.startswith("cuda")
+            and self.torch.cuda.is_available()
+            and self.torch.cuda.is_bf16_supported()
+        ):
+            return self.torch.amp.autocast(device_type="cuda", dtype=self.torch.bfloat16)
+        return nullcontext()
+
+    def _clear_cuda_cache(self, dev: str) -> None:
+        if dev.startswith("cuda") and self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
 
     def _compute_ce_loss_tensor(
         self,
@@ -248,6 +275,70 @@ class TargetValueSolver:
             shift_labels.reshape(-1),
         )
 
+    def _chunked_ce_no_grad(
+        self,
+        selected_h: Any,
+        selected_labels: Any,
+        lm_head: Any,
+    ) -> float:
+        n_tok = int(selected_labels.shape[0])
+        if n_tok <= 0:
+            return 0.0
+        chunk_tok = self.config.lm_head_chunk_tokens
+        lm_dtype = lm_head.weight.dtype
+        ce_sum = 0.0
+        for s in range(0, n_tok, chunk_tok):
+            e = min(n_tok, s + chunk_tok)
+            logits_c = lm_head(selected_h[s:e].to(dtype=lm_dtype))
+            ce_sum += float(
+                self.torch.nn.functional.cross_entropy(
+                    logits_c.float(),
+                    selected_labels[s:e],
+                    reduction="sum",
+                ).item()
+            )
+            del logits_c
+        return ce_sum / float(n_tok)
+
+    def _chunked_ce_backward(
+        self,
+        selected_h: Any,
+        selected_labels: Any,
+        lm_head: Any,
+    ) -> float:
+        """Exact token-chunked lm_head cross-entropy backward without full [B, T, V] logits."""
+        torch = self.torch
+        n_tok = int(selected_labels.shape[0])
+        if n_tok <= 0:
+            return 0.0
+
+        chunk_tok = self.config.lm_head_chunk_tokens
+        lm_dtype = lm_head.weight.dtype
+        grad_h = torch.empty_like(selected_h)
+        ce_sum = 0.0
+
+        for s in range(0, n_tok, chunk_tok):
+            e = min(n_tok, s + chunk_tok)
+            h_chunk = selected_h[s:e].detach().to(dtype=lm_dtype).requires_grad_(True)
+            logits_c = lm_head(h_chunk)
+            loss_c = (
+                torch.nn.functional.cross_entropy(
+                    logits_c.float(),
+                    selected_labels[s:e],
+                    reduction="sum",
+                )
+                / float(n_tok)
+            )
+            loss_c.backward()
+            grad_h[s:e] = h_chunk.grad.to(dtype=selected_h.dtype)
+            ce_sum += float(loss_c.item())
+            del h_chunk, logits_c, loss_c
+
+        if selected_h.requires_grad:
+            selected_h.backward(grad_h)
+        del grad_h
+        return ce_sum
+
     def solve_band_residuals(
         self,
         items: Sequence[SequenceTrainingItem],
@@ -262,7 +353,6 @@ class TargetValueSolver:
                 f"Invalid target_layer_index={target_layer_index} for {len(layers)} decoder layers."
             )
 
-        # Prepare sanitized sequences and sort by length to minimize padding waste
         prepared: list[tuple[str, tuple[int, ...], list[int], list[int]]] = []
         for item in items:
             ids = tuple(self.bridge._sanitize_token_ids(item.token_ids))
@@ -287,8 +377,10 @@ class TargetValueSolver:
         dev = getattr(self.bridge, "model_device", "cpu")
         target_layer_mod = layers[target_layer_index]
         batch_size = max(1, self.config.batch_size)
+        use_chunked = self._can_use_chunked_lm_head()
+        base_model = self.bridge.model.base_model if use_chunked else None
+        lm_head = self.bridge.model.get_output_embeddings() if use_chunked else None
 
-        # Freeze all model parameters so autograd builds graph ONLY from target_layer_index -> lm_head
         prev_grad_flags = [p.requires_grad for p in self.bridge.model.parameters()]
         for p in self.bridge.model.parameters():
             p.requires_grad_(False)
@@ -312,7 +404,7 @@ class TargetValueSolver:
                 if not bool(shift_mask.any().item()):
                     continue
 
-                # Capture base hidden state h_base at target_layer_index (no_grad)
+                # Capture base hidden state h_base at target_layer_index (no_grad, chunked CE)
                 captured_h: dict[str, Any] = {}
 
                 def _cap_hook(_mod: Any, _inp: Any, out: Any) -> None:
@@ -322,31 +414,45 @@ class TargetValueSolver:
 
                 cap_handle = target_layer_mod.register_forward_hook(_cap_hook)
                 try:
-                    with torch.no_grad(), self.bridge.sequential_layer_offload():
-                        base_out = self.bridge.model(
-                            input_ids=input_ids,
-                            attention_mask=attention_mask,
-                            use_cache=False,
-                        )
-                        base_logits = base_out.logits[:, :-1, :]
-                        base_labels = input_ids[:, 1:]
-                        batch_init_loss = float(
-                            torch.nn.functional.cross_entropy(
-                                base_logits[shift_mask].float(),
-                                base_labels[shift_mask],
-                            ).item()
-                        )
+                    with torch.no_grad(), self.bridge.sequential_layer_offload(), self._amp_context(dev):
+                        if use_chunked and base_model is not None and lm_head is not None:
+                            b_out = base_model(
+                                input_ids=input_ids,
+                                attention_mask=attention_mask,
+                                use_cache=False,
+                            )
+                            last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                            batch_init_loss = self._chunked_ce_no_grad(
+                                last_h[:, :-1, :][shift_mask],
+                                input_ids[:, 1:][shift_mask],
+                                lm_head,
+                            )
+                            del b_out, last_h
+                        else:
+                            base_out = self.bridge.model(
+                                input_ids=input_ids,
+                                attention_mask=attention_mask,
+                                use_cache=False,
+                            )
+                            base_logits = base_out.logits[:, :-1, :]
+                            base_labels = input_ids[:, 1:]
+                            batch_init_loss = float(
+                                torch.nn.functional.cross_entropy(
+                                    base_logits[shift_mask].float(),
+                                    base_labels[shift_mask],
+                                ).item()
+                            )
+                            del base_out, base_logits
                 finally:
                     cap_handle.remove()
 
                 if "h" not in captured_h:
                     continue
 
-                h_base = captured_h["h"].to(device=dev, dtype=torch.float32)  # [B, T, d]
+                h_base = captured_h["h"].to(device=dev, dtype=torch.float32)
                 hidden_dim = int(h_base.shape[-1])
-                loss_mask_f = loss_mask.unsqueeze(-1).to(dtype=torch.float32)  # [B, T, 1]
+                loss_mask_f = loss_mask.unsqueeze(-1).to(dtype=torch.float32)
 
-                # Per-sample norm ceiling at masked positions
                 per_sample_max_norm: list[float] = []
                 for bi in range(bsz):
                     h_slice = h_base[bi, loss_mask[bi]]
@@ -376,20 +482,37 @@ class TargetValueSolver:
                 try:
                     for step_i in range(self.config.steps):
                         optimizer.zero_grad(set_to_none=True)
-                        out = self.bridge.model(
-                            input_ids=input_ids,
-                            attention_mask=attention_mask,
-                            use_cache=False,
-                        )
-                        shift_logits = out.logits[:, :-1, :]
-                        shift_labels = input_ids[:, 1:]
-                        ce_loss = torch.nn.functional.cross_entropy(
-                            shift_logits[shift_mask].float(),
-                            shift_labels[shift_mask],
-                        )
-                        reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
-                        total_loss = ce_loss + reg_loss
-                        total_loss.backward()
+                        if use_chunked and base_model is not None and lm_head is not None:
+                            with self._amp_context(dev):
+                                b_out = base_model(
+                                    input_ids=input_ids,
+                                    attention_mask=attention_mask,
+                                    use_cache=False,
+                                )
+                            last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                            sel_h = last_h[:, :-1, :][shift_mask]
+                            sel_labels = input_ids[:, 1:][shift_mask]
+                            step_ce = self._chunked_ce_backward(sel_h, sel_labels, lm_head)
+                            reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
+                            reg_loss.backward()
+                            del b_out, last_h, sel_h, reg_loss
+                        else:
+                            out = self.bridge.model(
+                                input_ids=input_ids,
+                                attention_mask=attention_mask,
+                                use_cache=False,
+                            )
+                            shift_logits = out.logits[:, :-1, :]
+                            shift_labels = input_ids[:, 1:]
+                            ce_loss = torch.nn.functional.cross_entropy(
+                                shift_logits[shift_mask].float(),
+                                shift_labels[shift_mask],
+                            )
+                            reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
+                            total_loss = ce_loss + reg_loss
+                            total_loss.backward()
+                            step_ce = float(ce_loss.item())
+                            del out, shift_logits, ce_loss, reg_loss, total_loss
 
                         with torch.no_grad():
                             if delta_h.grad is not None and bool(torch.isfinite(delta_h.grad).all().item()):
@@ -401,7 +524,7 @@ class TargetValueSolver:
                                         max_n = per_sample_max_norm[bi]
                                         if d_norm > max_n and d_norm > 0.0:
                                             delta_h[bi, m_b].mul_(max_n / d_norm)
-                            batch_final_loss = float(ce_loss.item())
+                            batch_final_loss = step_ce
 
                         if (
                             step_i + 1 >= self.config.min_steps
@@ -429,17 +552,23 @@ class TargetValueSolver:
                         init_losses.append(batch_init_loss)
                         final_losses.append(batch_final_loss)
 
-                if (b_idx == 0) or ((b_idx + 1) % max(1, num_batches // 4) == 0) or (b_idx + 1 == num_batches):
+                if (
+                    (b_idx == 0)
+                    or ((b_idx + 1) % max(1, num_batches // 4) == 0)
+                    or (b_idx + 1 == num_batches)
+                ):
                     print(
                         f"[{stage_label}] residual solve batch {b_idx + 1}/{num_batches} "
                         f"(layer={target_layer_index}) | loss: {batch_init_loss:.4f} -> {batch_final_loss:.4f}",
                         flush=True,
                     )
 
-                del input_ids, attention_mask, h_base, delta_h, z_star
+                del input_ids, attention_mask, h_base, delta_h, z_star, optimizer
+                self._clear_cuda_cache(dev)
         finally:
             for p, flag in zip(self.bridge.model.parameters(), prev_grad_flags):
                 p.requires_grad_(flag)
+            self._clear_cuda_cache(dev)
             gc.collect()
 
         mean_init = sum(init_losses) / len(init_losses) if init_losses else 0.0
@@ -462,14 +591,7 @@ class TargetValueSolver:
         step_scale: float = 1.0,
         max_relative_delta: float = 0.10,
     ) -> tuple[list[SolvedLayerParam], list[str]]:
-        """Phase 2: Sweep ALL `band_samples` once (no_grad) and solve joint closed-form ΔW.
-
-        Returns:
-            (solved_params, unaligned_param_names)
-            `unaligned_param_names` lists subset-routed MoE experts whose input
-            activations do not span `[B, T]` so the caller can solve them via
-            `solve_for_param`.
-        """
+        """Phase 2: Sweep ALL `band_samples` once (no_grad, skipping lm_head) and solve ΔW."""
         torch = self.torch
         if not band_samples or not param_weights:
             return [], []
@@ -480,8 +602,9 @@ class TargetValueSolver:
         dev = getattr(self.bridge, "model_device", "cpu")
         batch_size = max(1, self.config.batch_size)
         hidden_dim = int(band_samples[0].target_hidden.shape[-1])
+        use_base_only = self._can_use_chunked_lm_head()
+        forward_mod = self.bridge.model.base_model if use_base_only else self.bridge.model
 
-        # Resolve modules and allocate constant-memory sufficient-statistic accumulators on CPU
         resolved_modules: dict[str, Any] = {}
         exact_mode: dict[str, bool] = {}
         s_rk: dict[str, Any] = {}
@@ -557,18 +680,18 @@ class TargetValueSolver:
                     )
                     bsz, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
 
-                    with self.bridge.sequential_layer_offload():
-                        _ = self.bridge.model(
+                    with self.bridge.sequential_layer_offload(), self._amp_context(dev):
+                        _ = forward_mod(
                             input_ids=input_ids,
                             attention_mask=attention_mask,
                             use_cache=False,
                         )
 
+                    del input_ids, attention_mask
                     if "h" not in batch_captured_h:
                         continue
-                    h_curr = batch_captured_h["h"]  # [B, T, d]
+                    h_curr = batch_captured_h["h"]
 
-                    # Identify which modules in this layer are full-[B, T] residual contributors
                     aligned_in_batch: dict[str, Any] = {}
                     for p_name in list(resolved_modules.keys()):
                         if p_name in unaligned:
@@ -582,7 +705,6 @@ class TargetValueSolver:
                         elif x_raw.ndim == 2 and x_raw.shape[0] == bsz * seq_len:
                             aligned_in_batch[p_name] = x_raw.reshape(bsz, seq_len, x_raw.shape[-1])
                         else:
-                            # Subset-routed MoE expert -> defer to direct routed solver
                             unaligned.add(p_name)
 
                     if not aligned_in_batch:
@@ -591,11 +713,11 @@ class TargetValueSolver:
                     denom = float(max(1, remaining_layers) * len(aligned_in_batch))
                     for bi, sample in enumerate(batch):
                         l_pos = list(sample.loss_positions)
-                        r_b = (sample.target_hidden - h_curr[bi, l_pos]) / denom  # [m_b, d]
+                        r_b = (sample.target_hidden - h_curr[bi, l_pos]) / denom
                         p_pos = list(sample.preserve_positions)
 
                         for p_name, x_bt in aligned_in_batch.items():
-                            k_t = x_bt[bi, l_pos]  # [m_b, in_dim]
+                            k_t = x_bt[bi, l_pos]
                             s_rk[p_name].addmm_(r_b.transpose(0, 1), k_t)
                             target_tok_counts[p_name] += int(k_t.shape[0])
                             if exact_mode[p_name]:
@@ -613,8 +735,8 @@ class TargetValueSolver:
         finally:
             for h in handles:
                 h.remove()
+            self._clear_cuda_cache(dev)
 
-        # Solve closed-form regularized null-space ΔW for each aligned parameter
         solved_list: list[SolvedLayerParam] = []
         with torch.no_grad():
             for p_name in resolved_modules:
@@ -662,7 +784,6 @@ class TargetValueSolver:
                     rel_delta = max_relative_delta
                     clipped = True
 
-                # Estimate preservation leak on C_0 subspace
                 leak = 0.0
                 if exact_mode[p_name] and preserve_tok_counts[p_name] > 0:
                     c0_norm = float(torch.linalg.norm(c_0[p_name]).item())
@@ -711,6 +832,12 @@ class TargetValueSolver:
         ids = self.bridge._sanitize_token_ids(list(token_ids)[: self.config.max_tokens])
         dev = getattr(self.bridge, "model_device", "cpu")
         input_ids = torch.tensor([ids], dtype=torch.long, device=dev)
+        use_chunked = self._can_use_chunked_lm_head()
+        base_model = self.bridge.model.base_model if use_chunked else None
+        lm_head = self.bridge.model.get_output_embeddings() if use_chunked else None
+
+        loss_pos, _ = _compute_loss_and_preserve_positions(len(ids), loss_token_indices)
+        loss_idx_t = torch.tensor(loss_pos, dtype=torch.long, device=dev)
 
         captured: dict[str, Any] = {}
 
@@ -725,12 +852,21 @@ class TargetValueSolver:
 
         cap_handle = target_module.register_forward_hook(_capture_hook)
         try:
-            with torch.no_grad(), self.bridge.sequential_layer_offload():
-                base_out = self.bridge.model(input_ids=input_ids, use_cache=False)
-                base_logits = base_out.logits.to("cpu", dtype=torch.float32)
-                initial_loss = float(
-                    self._compute_ce_loss_tensor(base_logits, input_ids.to("cpu"), loss_token_indices).item()
-                )
+            with torch.no_grad(), self.bridge.sequential_layer_offload(), self._amp_context(dev):
+                if use_chunked and base_model is not None and lm_head is not None:
+                    b_out = base_model(input_ids=input_ids, use_cache=False)
+                    last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                    initial_loss = self._chunked_ce_no_grad(
+                        last_h[0, loss_idx_t, :],
+                        input_ids[0, loss_idx_t + 1],
+                        lm_head,
+                    )
+                else:
+                    base_out = self.bridge.model(input_ids=input_ids, use_cache=False)
+                    base_logits = base_out.logits.to("cpu", dtype=torch.float32)
+                    initial_loss = float(
+                        self._compute_ce_loss_tensor(base_logits, input_ids.to("cpu"), loss_token_indices).item()
+                    )
         finally:
             cap_handle.remove()
 
@@ -765,11 +901,23 @@ class TargetValueSolver:
         try:
             for step_i in range(self.config.steps):
                 optimizer.zero_grad(set_to_none=True)
-                out = self.bridge.model(input_ids=input_ids, use_cache=False)
-                ce_loss = self._compute_ce_loss_tensor(out.logits, input_ids, loss_token_indices)
-                reg_loss = self.config.l2_reg * torch.mean(delta_v ** 2)
-                total_loss = ce_loss + reg_loss
-                total_loss.backward()
+                if use_chunked and base_model is not None and lm_head is not None:
+                    with self._amp_context(dev):
+                        b_out = base_model(input_ids=input_ids, use_cache=False)
+                    last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                    step_ce = self._chunked_ce_backward(
+                        last_h[0, loss_idx_t, :],
+                        input_ids[0, loss_idx_t + 1],
+                        lm_head,
+                    )
+                    reg_loss = self.config.l2_reg * torch.mean(delta_v ** 2)
+                    reg_loss.backward()
+                else:
+                    out = self.bridge.model(input_ids=input_ids, use_cache=False)
+                    ce_loss = self._compute_ce_loss_tensor(out.logits, input_ids, loss_token_indices)
+                    reg_loss = self.config.l2_reg * torch.mean(delta_v ** 2)
+                    (ce_loss + reg_loss).backward()
+                    step_ce = float(ce_loss.item())
 
                 with torch.no_grad():
                     if delta_v.grad is not None and bool(torch.isfinite(delta_v.grad).all().item()):
@@ -777,7 +925,7 @@ class TargetValueSolver:
                         d_norm = float(torch.linalg.norm(delta_v).item())
                         if d_norm > max_delta_abs and d_norm > 0.0:
                             delta_v.mul_(max_delta_abs / d_norm)
-                    final_loss = float(ce_loss.item())
+                    final_loss = step_ce
 
                 if (
                     step_i + 1 >= self.config.min_steps
@@ -789,6 +937,7 @@ class TargetValueSolver:
             inj_handle.remove()
             for p, flag in zip(self.bridge.model.parameters(), prev_grad_flags):
                 p.requires_grad_(flag)
+            self._clear_cuda_cache(dev)
 
         with torch.no_grad():
             bias = getattr(target_module, "bias", None)
