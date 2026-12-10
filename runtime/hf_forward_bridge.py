@@ -1,25 +1,21 @@
 """Low-VRAM sequential-offload Hugging Face forward & generation bridge.
 
-Keeps the full `transformers` model resident in CPU RAM and streams only the
-currently executing decoder layer onto the target accelerator (`cuda`/`rocm`/
-`mps`) via forward pre/post hooks, immediately offloading back to CPU and
-flushing accelerator cache after each layer.
-
-Provides:
-- Real `hidden_states_by_layer` and MoE `router_logits_by_layer` extraction
-- Non-destructive overlay weight application & restoration from SafeTensorMmapStore
-- Real causal-LM cross-entropy loss & perplexity measurement
-- Real `model.generate()` token generation and live scanner probe
+Keeps the full `transformers` model resident in CPU RAM (`float32` for safe
+autograd compatibility) and streams only the currently executing decoder layer
+onto the target accelerator (`cuda`/`rocm`/`mps`) during `no_grad` inference,
+immediately offloading back to CPU and flushing accelerator cache after each
+layer. During autograd (`TargetValueSolver`), keeps computation cleanly on CPU
+to prevent cross-device backward mismatches or unsupported CPU Half ops.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import gc
 import math
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Sequence
 
 from core.device_probe import DeviceProfile
 from runtime.layer_streamer import SafeTensorMmapStore
@@ -151,24 +147,27 @@ class HFForwardBridge:
         )
         self.use_layer_offload = self.target_device != "cpu"
 
-        dtype = torch_dtype
-        if dtype is None:
-            dtype = torch.float32
-            if device_profile is not None and self.use_layer_offload:
-                if device_profile.recommended_dtype == "bfloat16":
-                    dtype = torch.bfloat16
-                elif device_profile.recommended_dtype == "float16":
-                    dtype = torch.float16
+        # Keep CPU-resident weights in float32 so autograd passes never hit unsupported CPU Half ops.
+        dtype = torch_dtype if torch_dtype is not None else torch.float32
+        load_kwargs: dict[str, Any] = {
+            "low_cpu_mem_usage": True,
+            "device_map": None,
+            "trust_remote_code": trust_remote_code,
+        }
 
-        # Strictly load onto CPU RAM first — never move the entire model to GPU VRAM at once.
         try:
-            self.model = transformers.AutoModelForCausalLM.from_pretrained(
-                str(self.model_dir),
-                torch_dtype=dtype,
-                low_cpu_mem_usage=True,
-                device_map=None,
-                trust_remote_code=trust_remote_code,
-            )
+            try:
+                self.model = transformers.AutoModelForCausalLM.from_pretrained(
+                    str(self.model_dir),
+                    dtype=dtype,
+                    **load_kwargs,
+                )
+            except TypeError:
+                self.model = transformers.AutoModelForCausalLM.from_pretrained(
+                    str(self.model_dir),
+                    torch_dtype=dtype,
+                    **load_kwargs,
+                )
         except Exception as exc:
             raise HFBridgeError(
                 f"Failed to load AutoModelForCausalLM from '{self.model_dir}': {exc}"
@@ -189,6 +188,14 @@ class HFForwardBridge:
 
         self._saved_base_params: dict[str, Any] = {}
         self._offloaded_layer_events = 0
+
+    @property
+    def model_device(self) -> str:
+        """Return the active device where model parameters currently reside."""
+        try:
+            return str(next(self.model.parameters()).device)
+        except StopIteration:
+            return "cpu"
 
     @property
     def vocab_size(self) -> int:
@@ -245,8 +252,12 @@ class HFForwardBridge:
 
     @contextmanager
     def sequential_layer_offload(self) -> Iterator[None]:
-        """Context manager moving ONLY the active decoder layer to target_device and back."""
-        if not self.use_layer_offload or not self.decoder_layers:
+        """Stream only the active decoder layer onto target_device during no_grad inference."""
+        if (
+            not self.use_layer_offload
+            or not self.decoder_layers
+            or self.torch.is_grad_enabled()
+        ):
             yield
             return
 
@@ -302,7 +313,6 @@ class HFForwardBridge:
                     return self._sanitize_token_ids(ids[:max_length])
             except Exception:
                 pass
-        # Deterministic byte-level fallback when no tokenizer files exist on tiny test fixtures
         raw = [int(b) for b in text.encode("utf-8")[:max_length]]
         return self._sanitize_token_ids(raw)
 
@@ -338,7 +348,6 @@ class HFForwardBridge:
             def _hook(_mod: Any, _inp: Any, out: Any) -> None:
                 h = out[0] if isinstance(out, tuple) else out
                 if isinstance(h, self.torch.Tensor):
-                    # Squeeze batch dim -> [seq_len, hidden_size] on CPU
                     captured_hidden[idx] = h.detach().to("cpu", dtype=self.torch.float32).squeeze(0)
 
             return _hook
@@ -363,7 +372,7 @@ class HFForwardBridge:
                 hook_handles.append(router_mod.register_forward_hook(_make_router_hook(idx)))
 
         try:
-            with self.sequential_layer_offload(), self.torch.no_grad():
+            with self.torch.no_grad(), self.sequential_layer_offload():
                 outputs = self.model(input_ids=input_ids, use_cache=False)
                 logits = outputs.logits.to("cpu", dtype=self.torch.float32)
         finally:
@@ -417,7 +426,7 @@ class HFForwardBridge:
         """Compute real causal-LM cross-entropy loss and perplexity on `token_ids`."""
         ids = self._sanitize_token_ids(token_ids)
         input_ids = self.torch.tensor([ids], dtype=self.torch.long, device="cpu")
-        with self.sequential_layer_offload(), self.torch.no_grad():
+        with self.torch.no_grad(), self.sequential_layer_offload():
             outputs = self.model(input_ids=input_ids, use_cache=False)
             logits = outputs.logits.to("cpu", dtype=self.torch.float32)
         loss_val = self._compute_masked_ce_loss(
@@ -433,7 +442,7 @@ class HFForwardBridge:
         max_new_tokens: int = 24,
         do_sample: bool = False,
     ) -> tuple[str, tuple[int, ...]]:
-        """Run real `model.generate()` with sequential layer offload."""
+        """Run real `model.generate()` with fast CPU KV-cache or safe GPU layer offload."""
         ids = self.encode_text(prompt, max_length=256)
         input_ids = self.torch.tensor([ids], dtype=self.torch.long, device="cpu")
         attention_mask = self.torch.ones_like(input_ids)
@@ -443,13 +452,13 @@ class HFForwardBridge:
         if pad_id is None:
             pad_id = 0
 
-        with self.sequential_layer_offload(), self.torch.no_grad():
+        with self.torch.no_grad(), self.sequential_layer_offload():
             out_ids = self.model.generate(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 max_new_tokens=max(1, int(max_new_tokens)),
                 do_sample=do_sample,
-                use_cache=False,
+                use_cache=not self.use_layer_offload,
                 pad_token_id=int(pad_id),
             )
 

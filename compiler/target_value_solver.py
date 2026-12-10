@@ -88,8 +88,9 @@ class TargetValueSolver:
         input_ids: Any,
         loss_token_indices: Sequence[int] | None,
     ) -> Any:
+        input_ids_aligned = input_ids.to(logits.device)
         shift_logits = logits[:, :-1, :].contiguous()
-        shift_labels = input_ids[:, 1:].contiguous()
+        shift_labels = input_ids_aligned[:, 1:].contiguous()
 
         if loss_token_indices is not None:
             valid = sorted(
@@ -129,7 +130,7 @@ class TargetValueSolver:
             )
 
         ids = self.bridge._sanitize_token_ids(list(token_ids)[: self.config.max_tokens])
-        input_ids = torch.tensor([ids], dtype=torch.long, device="cpu")
+        input_ids = torch.tensor([ids], dtype=torch.long, device=self.bridge.model_device)
 
         # Pass 1: Capture real input K and base output V_0 without autograd
         captured: dict[str, Any] = {}
