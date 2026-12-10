@@ -128,13 +128,38 @@ class TelegramTerminal:
             return "stdlib_https"
 
     def is_authorized(self, user_id: int | None) -> bool:
-        """Strict constant-intent integer check against TELEGRAM_ADMIN_ID."""
+        """Strict integer check against TELEGRAM_ADMIN_ID."""
         if user_id is None or self.admin_id is None:
             return False
         try:
             return int(user_id) == int(self.admin_id)
         except (TypeError, ValueError):
             return False
+
+    def build_online_notification(self) -> str:
+        """Build automatic completion & ready notification pushed to TELEGRAM_ADMIN_ID."""
+        lines = [
+            "Avishkar-Core v3 — Compilation Complete & Admin Terminal ONLINE",
+            f"Model   : {self.hooks.config.base_model_id}",
+            f"Host    : {self.hooks.env_profile.host_type} | Backend: {self.hooks.device_profile.backend}",
+        ]
+        if self.hooks.compile_report is not None:
+            cr = self.hooks.compile_report
+            lines.append(
+                f"Compile : {len(set(cr.all_modified_tensors))} tensor(s) modified | "
+                f"Stage1={'SKIP' if cr.stage1.skipped else 'OK'} | "
+                f"Stage2={'SKIP' if cr.stage2.skipped else 'OK'}"
+            )
+        if self.hooks.verification_report is not None:
+            vr = self.hooks.verification_report
+            loc = vr.locality_audit
+            lines.append(vr.summary_line())
+            lines.append(
+                f"PPL     : {loc.base_perplexity:.3f} -> {loc.compiled_perplexity:.3f} "
+                f"({loc.perplexity_delta_ratio:+.2%})"
+            )
+        lines.append("Commands: /status | /test <prompt> | /verify | /approve_upload | /rollback | /exit")
+        return "\n".join(lines)
 
     def _sanitize_error(self, exc: Exception) -> str:
         msg = str(exc)
@@ -188,6 +213,11 @@ class TelegramTerminal:
         if not self.is_authorized(msg.user_id):
             self.stats.unauthorized_attempts += 1
             self.stats.last_unauthorized_user_id = msg.user_id
+            print(
+                f"[TelegramAuth] Denied user_id={msg.user_id} (chat_id={msg.chat_id}); "
+                f"expected TELEGRAM_ADMIN_ID={self.admin_id}",
+                flush=True,
+            )
             denial = "Access denied: this Avishkar-Core v3 terminal is locked to its configured admin."
             self.send_text(msg.chat_id, denial)
             return TelegramDispatchResult(
@@ -239,21 +269,26 @@ class TelegramTerminal:
         )
         return self.handle_message(envelope)
 
+    def _notify_admin_online(self) -> None:
+        if self.admin_id is None:
+            return
+        try:
+            self.send_text(self.admin_id, self.build_online_notification())
+            print(f"[Telegram] Online notification sent to admin_id={self.admin_id}.", flush=True)
+        except Exception as exc:
+            print(
+                f"[Telegram] Could not push startup notification to admin_id={self.admin_id}: "
+                f"{self._sanitize_error(exc)}",
+                flush=True,
+            )
+
     def run_polling_stdlib(
         self,
         max_polls: int | None = None,
         poll_interval_sec: float = 1.0,
     ) -> int:
         """Zero-dependency long-polling loop via Telegram HTTPS Bot API."""
-        if self.admin_id is not None:
-            self.send_text(
-                self.admin_id,
-                "Avishkar-Core v3 Admin Terminal ONLINE.\n"
-                f"Host: {self.hooks.env_profile.host_type} | "
-                f"Backend: {self.hooks.device_profile.backend}\n"
-                "Send /help for commands.",
-            )
-
+        self._notify_admin_online()
         offset = 0
         polls = 0
         handled = 0
@@ -294,7 +329,6 @@ class TelegramTerminal:
             )
 
             async def _on_text(update: Any, context: Any) -> None:
-                _ = context
                 if update.effective_user is None or update.effective_chat is None:
                     return
                 if update.message is None or not update.message.text:
@@ -306,10 +340,14 @@ class TelegramTerminal:
                     text=str(update.message.text),
                     username=update.effective_user.username,
                 )
-                # Use python-telegram-bot async reply path cleanly
                 if not self.is_authorized(env.user_id):
                     self.stats.unauthorized_attempts += 1
                     self.stats.last_unauthorized_user_id = env.user_id
+                    print(
+                        f"[TelegramAuth] Denied user_id={env.user_id} (chat_id={env.chat_id}); "
+                        f"expected TELEGRAM_ADMIN_ID={self.admin_id}",
+                        flush=True,
+                    )
                     await update.message.reply_text(
                         "Access denied: this Avishkar-Core v3 terminal is locked to its configured admin."
                     )
@@ -328,8 +366,14 @@ class TelegramTerminal:
                     context.application.stop_running()
 
             self.stats.transport_backend = "python_telegram_bot"
+            self._notify_admin_online()
             app = ApplicationBuilder().token(self._bot_token).build()
             app.add_handler(MessageHandler(filters.TEXT, _on_text))
+            print(
+                f"[Telegram] Bot polling started (admin_id={self.admin_id}). "
+                "Ensure no other instance uses this bot token.",
+                flush=True,
+            )
             app.run_polling(drop_pending_updates=True)
             return
         except ImportError:
