@@ -1,0 +1,14 @@
+# Secrets & local configs (NEVER commit)
+.env
+.env.*
+!.env.example
+
+# Heavy model caches, build artifacts & runner logs
+.cache/
+artifacts/
+.agent_logs/
+__pycache__/
+*.py[cod]
+*.safetensors
+*.bin
+.ipynb_checkpoints/

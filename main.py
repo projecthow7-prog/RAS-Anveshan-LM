@@ -1,0 +1,497 @@
+"""Avishkar-Core v3 — Master Orchestrator Entrypoint.
+
+Connects all 8 Subsystems cleanly:
+  1. Config (.env) + Device & Environment Probe
+  2. HF Auth + Model Fetcher + Dataset Streamer
+  3. Micro-Plugin Adapter Registry + Universal Model Scanner -> artifacts/model_profile.json
+  4. Exact-Schema Dataset & ChatTemplate Compiler (Thinking/Non-Thinking Switch)
+  5. Zero-Leak Layer-by-Layer Double-Buffered RAM/VRAM & MoE Streamer + HFForwardBridge
+  6. Two-Stage Weight Compiler (Real K,V* Solver) + Micro-Polish + Anti-Parrot Verification Gate
+  7. Dual Control Interface (Local CLI vs Admin-Locked Telegram Bot Terminal)
+  8. Verification-Gated Sharded Safetensors Exporter & Resumable HF Auto-Uploader
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence, TextIO
+
+from compiler.stage_pipeline import (
+    PipelineConfig,
+    TwoStageCompilationReport,
+    TwoStageCompilerPipeline,
+)
+from compiler.target_value_solver import TargetValueSolveConfig
+from compiler.template_engine import ChatTemplateEngine
+from compiler.verification_gate import (
+    AntiParrotVerificationGate,
+    VerificationCase,
+    VerificationReport,
+    VerificationThresholds,
+    build_default_verification_cases,
+)
+from compiler.weight_compiler import WeightUpdateConfig
+from config.env_loader import AvishkarConfig, load_config
+from core.device_probe import DeviceProfile, probe_device
+from core.env_detector import EnvironmentProfile, detect_environment
+from io_hf.dataset_streamer import stream_finetune_dataset
+from io_hf.hf_auth import HFAuthStatus, verify_hf_auth
+from io_hf.model_fetcher import ModelManifest, fetch_model
+from io_hf.model_uploader import (
+    ExportManifest,
+    UploadResult,
+    export_verified_model,
+    upload_verified_export,
+)
+from runtime.hf_forward_bridge import HFForwardBridge
+from runtime.layer_streamer import LayerStreamer
+from runtime.memory_pool import DoubleBufferPool
+from scanner.model_scanner import ModelProfile, scan_model
+from scanner.profile_reporter import save_and_report_profile
+from ui.cli_terminal import TerminalHooks
+from ui.interface_router import InterfaceRouter
+
+
+@dataclass
+class OrchestratorRunResult:
+    """Complete auditable result of one end-to-end Avishkar-Core v3 run."""
+
+    config_safe: dict[str, Any]
+    device_profile: DeviceProfile
+    env_profile: EnvironmentProfile
+    auth_status: HFAuthStatus
+    manifest: ModelManifest
+    model_profile: ModelProfile
+    profile_artifact_path: Path
+    compile_report: TwoStageCompilationReport | None = None
+    verification_report: VerificationReport | None = None
+    export_manifest: ExportManifest | None = None
+    upload_result: UploadResult | None = None
+    interface_result: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "config": self.config_safe,
+            "device": self.device_profile.to_dict(),
+            "environment": self.env_profile.to_dict(),
+            "auth": self.auth_status.to_dict(),
+            "manifest": self.manifest.to_dict(),
+            "profile_artifact_path": str(self.profile_artifact_path),
+            "is_thinking_model": self.model_profile.thinking.is_thinking_model,
+            "topology_kind": self.model_profile.topology.topology_kind,
+            "compile_report": self.compile_report.to_dict() if self.compile_report else None,
+            "verification_report": (
+                self.verification_report.to_dict() if self.verification_report else None
+            ),
+            "export_manifest": self.export_manifest.to_dict() if self.export_manifest else None,
+            "upload_result": self.upload_result.to_dict() if self.upload_result else None,
+            "interface_result": self.interface_result,
+        }
+
+
+def _collect_verification_cases_from_finetune(
+    config: AvishkarConfig,
+    is_thinking_model: bool = True,
+    max_samples: int = 3,
+) -> list[VerificationCase]:
+    """Sample Stage 2 records to build Anti-Parrot probe cases."""
+    raw_rows: list[dict[str, str]] = []
+    if config.has_finetune_stage:
+        for rec in stream_finetune_dataset(config, max_records=max_samples):
+            raw_rows.append(rec.to_schema_dict())
+
+    cases = build_default_verification_cases(
+        raw_rows,
+        max_cases_per_category=max_samples,
+        is_thinking_model=is_thinking_model,
+    )
+    if not cases:
+        cases = [
+            VerificationCase(
+                case_id="sanity-direct-01",
+                category="direct",
+                prompt="Summarize the model compilation status.",
+                expected_keywords=("compiled", "weights", "verified"),
+            )
+        ]
+    return cases
+
+
+def _build_real_hf_responder(
+    bridge: HFForwardBridge,
+    streamer: LayerStreamer,
+    profile: ModelProfile,
+    max_new_tokens: int = 24,
+) -> Callable[[str | VerificationCase], str]:
+    """Real responder that applies compiled overlay weights and runs `model.generate()`."""
+    template_engine = ChatTemplateEngine(profile)
+
+    def _respond(prompt_or_case: str | VerificationCase) -> str:
+        prompt_text = (
+            prompt_or_case.prompt
+            if isinstance(prompt_or_case, VerificationCase)
+            else str(prompt_or_case)
+        )
+        system_text = (
+            prompt_or_case.system if isinstance(prompt_or_case, VerificationCase) else ""
+        )
+        formatted = template_engine.format_inference_prompt(user=prompt_text, system=system_text)
+        bridge.apply_overlay_weights(streamer.store)
+        generated_text, _ = bridge.generate_text(
+            prompt=formatted,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+        )
+        return generated_text
+
+    return _respond
+
+
+def _build_synthetic_dev_responder(
+    streamer: LayerStreamer,
+    profile: ModelProfile,
+) -> Callable[[str | VerificationCase], str]:
+    """Explicit `--synthetic-dev` responder (no HF model forward pass)."""
+    template_engine = ChatTemplateEngine(profile)
+
+    def _respond(prompt_or_case: str | VerificationCase) -> str:
+        prompt_text = (
+            prompt_or_case.prompt
+            if isinstance(prompt_or_case, VerificationCase)
+            else str(prompt_or_case)
+        )
+        system_text = (
+            prompt_or_case.system if isinstance(prompt_or_case, VerificationCase) else ""
+        )
+        formatted = template_engine.format_inference_prompt(user=prompt_text, system=system_text)
+        streamed_layers = sum(1 for _ in streamer.iter_layers())
+        body = (
+            f"Synthetic dev verification across {streamed_layers} streamed layers "
+            f"(prompt_chars={len(formatted)})."
+        )
+        if profile.thinking.is_thinking_model and profile.thinking.open_tag and profile.thinking.close_tag:
+            return f"{profile.thinking.open_tag}\nSynthetic dev trace.\n{profile.thinking.close_tag}\n{body}"
+        return body
+
+    return _respond
+
+
+def run_avishkar_pipeline(
+    env_file: str | Path = ".env",
+    environ: Mapping[str, str] | None = None,
+    scan_only: bool = False,
+    dry_run: bool = False,
+    interactive: bool = True,
+    auto_approve_upload: bool = False,
+    synthetic_dev: bool = False,
+    export_dir: str | Path | None = None,
+    shard_size_bytes_override: int | None = None,
+    compile_mode: str = "add",
+    max_pretrain_records: int | None = None,
+    max_finetune_records: int | None = None,
+    allow_network_auth: bool = False,
+    hf_api_client: Any = None,
+    custom_responder: Callable[[VerificationCase], str] | None = None,
+    verification_thresholds: VerificationThresholds | None = None,
+    update_config: WeightUpdateConfig | None = None,
+    target_solve_config: TargetValueSolveConfig | None = None,
+    cli_input: TextIO | None = None,
+    cli_output: TextIO | None = None,
+    telegram_sender: Callable[[int, str], None] | None = None,
+    is_tty_override: bool | None = None,
+    display_profile: bool = True,
+) -> OrchestratorRunResult:
+    """Execute the full Avishkar-Core v3 workflow across all 8 Subsystems."""
+    # --- Subsystem 1: Master .env + Device & Environment Probe ---
+    config = load_config(env_file=env_file, environ=environ)
+    device_profile = probe_device(config=config, environ=environ)
+    env_profile = detect_environment(
+        config=config,
+        environ=environ,
+        is_tty=is_tty_override,
+    )
+
+    # --- Subsystem 2: Safe HF Auth & Model Manifest Fetch ---
+    auth_status = verify_hf_auth(
+        config,
+        allow_network=allow_network_auth,
+        api_client=hf_api_client,
+    )
+    manifest = fetch_model(config, metadata_only=scan_only)
+
+    use_real_bridge = (not synthetic_dev) and (not manifest.metadata_only) and device_profile.can_compile_weights
+    bridge_ctx = (
+        HFForwardBridge(manifest.local_dir, device_profile=device_profile)
+        if use_real_bridge
+        else nullcontext(None)
+    )
+
+    with bridge_ctx as hf_bridge:
+        # --- Subsystem 3: Universal Model Scanner (with Real Live Probe in Production) ---
+        model_profile = scan_model(manifest, hf_bridge=hf_bridge)
+        profile_path, _ = save_and_report_profile(
+            model_profile,
+            artifacts_dir=config.artifacts_dir,
+            display=display_profile,
+            stream=cli_output,
+            prefer_rich=False,
+        )
+
+        run_result = OrchestratorRunResult(
+            config_safe=config.to_safe_dict(),
+            device_profile=device_profile,
+            env_profile=env_profile,
+            auth_status=auth_status,
+            manifest=manifest,
+            model_profile=model_profile,
+            profile_artifact_path=profile_path,
+        )
+
+        if scan_only or not device_profile.can_compile_weights:
+            return run_result
+
+        # --- Subsystem 5 & 6: Zero-Leak Double-Buffered Streaming + Two-Stage Compiler ---
+        memory_pool = DoubleBufferPool(device_profile, enforce_budget=True)
+        resolved_export_dir = (
+            Path(export_dir)
+            if export_dir is not None
+            else (config.artifacts_dir / "compiled_export")
+        )
+
+        with LayerStreamer(manifest, model_profile, memory_pool) as streamer:
+            pipeline = TwoStageCompilerPipeline(
+                config=config,
+                profile=model_profile,
+                streamer=streamer,
+                pipeline_config=PipelineConfig(
+                    max_pretrain_records=max_pretrain_records,
+                    max_finetune_records=max_finetune_records,
+                    synthetic_dev=synthetic_dev,
+                    update_config=(
+                        update_config
+                        if update_config is not None
+                        else WeightUpdateConfig(mode=compile_mode)
+                    ),
+                    target_solve_config=(
+                        target_solve_config
+                        if target_solve_config is not None
+                        else TargetValueSolveConfig()
+                    ),
+                ),
+                hf_bridge=hf_bridge,
+            )
+
+            # Capture real base perplexity on lead Stage 2 sequence BEFORE compilation
+            eval_token_ids: list[int] | None = None
+            eval_target_indices: list[int] | None = None
+            base_ppl: float | None = None
+            if hf_bridge is not None and config.has_finetune_stage:
+                first_recs = list(stream_finetune_dataset(config, max_records=1))
+                if first_recs:
+                    lead_compiled = pipeline.dataset_compiler.compile_finetune_record(first_recs[0])
+                    eval_token_ids = list(lead_compiled.token_ids)
+                    eval_target_indices = list(lead_compiled.assistant_token_indices) or None
+                    _, base_ppl = hf_bridge.compute_sequence_loss_and_perplexity(
+                        eval_token_ids,
+                        target_token_indices=eval_target_indices,
+                    )
+
+            compile_report = pipeline.run()
+            run_result.compile_report = compile_report
+
+            # --- Verification Gate (Anti-Parrot Multi-Hop + Real Perplexity + Micro-Polish) ---
+            cases = _collect_verification_cases_from_finetune(
+                config,
+                is_thinking_model=model_profile.thinking.is_thinking_model,
+            )
+            if hf_bridge is not None:
+                live_responder = _build_real_hf_responder(hf_bridge, streamer, model_profile)
+            else:
+                live_responder = _build_synthetic_dev_responder(streamer, model_profile)
+
+            eval_responder = custom_responder if custom_responder is not None else live_responder
+
+            perplexity_fn: Callable[[LayerStreamer], tuple[float, float]] | None = None
+            if hf_bridge is not None and eval_token_ids is not None and base_ppl is not None:
+                def _real_perplexity_fn(active_streamer: LayerStreamer) -> tuple[float, float]:
+                    hf_bridge.apply_overlay_weights(active_streamer.store)
+                    _, compiled_ppl = hf_bridge.compute_sequence_loss_and_perplexity(
+                        eval_token_ids,
+                        target_token_indices=eval_target_indices,
+                    )
+                    return base_ppl, compiled_ppl
+
+                perplexity_fn = _real_perplexity_fn
+
+            untouched_map = (
+                {
+                    li: tr.untouched_experts
+                    for li, tr in pipeline._last_moe_trace.layer_traces.items()
+                    if tr.untouched_experts
+                }
+                if pipeline._last_moe_trace is not None
+                else None
+            )
+
+            gate = AntiParrotVerificationGate(
+                model_profile,
+                thresholds=(
+                    verification_thresholds
+                    if verification_thresholds is not None
+                    else VerificationThresholds()
+                ),
+            )
+            verification_report = gate.verify_and_polish(
+                pipeline=pipeline,
+                cases=cases,
+                responder=eval_responder,
+                expected_untouched_experts=untouched_map,
+                perplexity_fn=perplexity_fn,
+                auto_rollback_on_fail=False,
+            )
+            run_result.verification_report = verification_report
+
+            def _perform_export_and_upload() -> dict[str, Any]:
+                active_ver = hooks.verification_report
+                assert active_ver is not None
+                exp_manifest = export_verified_model(
+                    store=streamer.store,
+                    profile=model_profile,
+                    verification_report=active_ver,
+                    export_dir=resolved_export_dir,
+                    shard_size_gb=config.shard_size_gb,
+                    shard_size_bytes_override=shard_size_bytes_override,
+                    compile_report=compile_report,
+                    output_repo=config.hf_output_repo,
+                )
+                run_result.export_manifest = exp_manifest
+                up_res = upload_verified_export(
+                    config=config,
+                    export_manifest=exp_manifest,
+                    verification_report=active_ver,
+                    dry_run=dry_run,
+                    api_client=hf_api_client,
+                )
+                run_result.upload_result = up_res
+                return up_res.to_dict()
+
+            hooks = TerminalHooks(
+                config=config,
+                device_profile=device_profile,
+                env_profile=env_profile,
+                model_profile=model_profile,
+                compile_report=compile_report,
+                verification_report=verification_report,
+                test_prompt_fn=lambda prompt: live_responder(prompt),
+                verify_fn=lambda: gate.evaluate(
+                    streamer=streamer,
+                    cases=cases,
+                    responder=eval_responder,
+                    expected_untouched_experts=untouched_map,
+                    perplexity_fn=perplexity_fn,
+                ),
+                rollback_fn=pipeline.rollback_all,
+                upload_fn=_perform_export_and_upload,
+            )
+            hooks.record_progress("compile", 2, 2, compile_report.stage2.summary_line())
+            hooks.record_progress("verify", 1, 1, verification_report.summary_line())
+
+            # --- Subsystem 7: Dual Interface Routing (Local CLI vs Admin-Locked Telegram) ---
+            if interactive:
+                router = InterfaceRouter(
+                    hooks=hooks,
+                    cli_input=cli_input,
+                    cli_output=cli_output,
+                    prefer_rich=False,
+                    telegram_sender=telegram_sender,
+                )
+                run_result.interface_result = router.launch(dry_run=dry_run and cli_input is None)
+
+            # --- Subsystem 8: Auto Export & Verified HF Upload ---
+            if (
+                auto_approve_upload
+                and run_result.upload_result is None
+                and verification_report.upload_allowed
+            ):
+                _perform_export_and_upload()
+
+    return run_result
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="avishkar-core-v3",
+        description="Avishkar-Core v3 — Universal Hybrid Weight Compiler & HF Auto-Publisher",
+    )
+    parser.add_argument("--env-file", default=".env", help="Path to master .env control file")
+    parser.add_argument(
+        "--scan-only",
+        action="store_true",
+        help="Run device/env probe + Universal Model Scanner -> artifacts/model_profile.json and exit",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Compile, verify, and export locally without pushing to Hugging Face Hub",
+    )
+    parser.add_argument(
+        "--no-interactive",
+        action="store_true",
+        help="Skip launching interactive CLI/Telegram terminal after verification",
+    )
+    parser.add_argument(
+        "--auto-approve-upload",
+        action="store_true",
+        help="Automatically export and upload if Anti-Parrot Verification Gate passes",
+    )
+    parser.add_argument(
+        "--synthetic-dev",
+        action="store_true",
+        help="Explicit dev mode using synthetic (K, V) pairs instead of real HF forward passes",
+    )
+    parser.add_argument(
+        "--export-dir",
+        default=None,
+        help="Target directory for sharded safetensors export bundle",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("add", "replace"),
+        default="add",
+        help="Weight update mode for null-space compiler",
+    )
+    parser.add_argument("--max-pretrain", type=int, default=None, help="Cap Stage 1 records")
+    parser.add_argument("--max-finetune", type=int, default=None, help="Cap Stage 2 records")
+    parser.add_argument(
+        "--json-summary",
+        action="store_true",
+        help="Print final sanitized JSON orchestration summary to stdout",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    result = run_avishkar_pipeline(
+        env_file=args.env_file,
+        scan_only=args.scan_only,
+        dry_run=args.dry_run,
+        interactive=not args.no_interactive,
+        auto_approve_upload=args.auto_approve_upload,
+        synthetic_dev=args.synthetic_dev,
+        export_dir=args.export_dir,
+        compile_mode=args.mode,
+        max_pretrain_records=args.max_pretrain,
+        max_finetune_records=args.max_finetune,
+    )
+    if args.json_summary:
+        print(json.dumps(result.to_dict(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
