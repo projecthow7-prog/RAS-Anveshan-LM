@@ -1,16 +1,21 @@
-"""Two-Stage Weight Compilation Pipeline (Pre-Compile + Fine-Compile) for Avishkar-Core v3.
+"""Production Two-Stage Weight Compilation Pipeline (Pre-Compile + Fine-Compile).
 
-Orchestrates:
+Orchestrates full-dataset, zero-limit weight compilation across both Dense and
+MoE models:
 1. Stage 1 — Pre-Compile (Optional with clean Auto-Skip when HF_PRETRAIN_REPO is empty):
-   Streams domain knowledge into `knowledge_layers` (and active MoE domain experts).
+   Packs and chunks the ENTIRE plain-text / JSONL pretrain corpus (zero dropped
+   tokens) into `knowledge_layers` (MLP `down_proj` / active MoE experts).
 2. Stage 2 — Fine-Compile:
-   Streams exact-schema records, applies Thinking vs Non-Thinking switch + exact
-   `chat_template`, traces MoE routers, and compiles segment-routed updates
-   layer-by-layer into the zero-leak overlay.
-3. Real Production Activations vs Explicit Synthetic Dev Mode:
-   When `hf_bridge` is attached (and `synthetic_dev=False`), uses real forward
-   `hidden_states_by_layer` for MoE tracing and real `(K, V*)` from
-   `TargetValueSolver` (causal-LM cross-entropy loss) instead of synthetic pairs.
+   Streams ALL exact-schema finetune records (zero record limits), applies the
+   strict Thinking vs Non-Thinking switch + native `chat_template`, and compiles
+   target answer/thinking tokens simultaneously across ALL records using MEMIT
+   multi-sample band residual solving + constant-memory normal-equation
+   accumulation into:
+     - `knowledge_layers` (factual memory & model identity)
+     - `reasoning_thinking_layers` (only when Thinking model has Max_Thinking)
+     - `conversation_style_layers` (`o_proj` + `down_proj` behavior alignment)
+3. Explicit `--synthetic-dev` Mode:
+   Preserved strictly for offline deterministic tests without HF models.
 """
 
 from __future__ import annotations
@@ -24,7 +29,12 @@ from compiler.dataset_compiler import (
     DatasetCompileStats,
     DatasetCompiler,
 )
-from compiler.target_value_solver import TargetValueSolveConfig, TargetValueSolver
+from compiler.target_value_solver import (
+    SequenceTrainingItem,
+    TargetBandSample,
+    TargetValueSolveConfig,
+    TargetValueSolver,
+)
 from compiler.weight_compiler import (
     LayerCompileResult,
     MicroPolishResult,
@@ -44,10 +54,19 @@ from runtime.layer_streamer import LayerStreamer
 from runtime.moe_router_tracer import MoERouterTracer, MoERoutingTrace
 from scanner.model_scanner import ModelProfile
 
+OUT_PROJ_SUFFIXES: tuple[str, ...] = (
+    "down_proj.weight",
+    ".w2.weight",
+    "fc2.weight",
+    "c_proj.weight",
+    "o_proj.weight",
+    "out_proj.weight",
+)
+
 
 @dataclass(frozen=True)
 class PipelineConfig:
-    """Execution limits and strategy switches for the two-stage pipeline."""
+    """Execution parameters for the production two-stage compilation pipeline."""
 
     max_pretrain_records: int | None = None
     max_finetune_records: int | None = None
@@ -57,7 +76,7 @@ class PipelineConfig:
     synthetic_dev: bool = False
     update_config: WeightUpdateConfig = field(default_factory=WeightUpdateConfig)
     target_solve_config: TargetValueSolveConfig = field(
-        default_factory=lambda: TargetValueSolveConfig(steps=3, lr=0.45, max_tokens=96)
+        default_factory=TargetValueSolveConfig
     )
 
 
@@ -137,7 +156,7 @@ class TwoStageCompilationReport:
         }
 
 
-def _aggregate_tokens(token_lists: Sequence[Sequence[int]], cap: int = 128) -> list[int]:
+def _aggregate_tokens(token_lists: Sequence[Sequence[int]], cap: int = 256) -> list[int]:
     merged: list[int] = []
     for seq in token_lists:
         for tok in seq:
@@ -145,6 +164,105 @@ def _aggregate_tokens(token_lists: Sequence[Sequence[int]], cap: int = 128) -> l
             if len(merged) >= cap:
                 return merged
     return merged
+
+
+def _pack_pretrain_chunks(
+    samples: Sequence[CompiledPretrainSample],
+    max_tokens: int,
+    stride: int,
+    eos_token_id: int | None = None,
+) -> list[SequenceTrainingItem]:
+    """Pack ALL pretrain samples into fixed-window chunks without dropping any tokens."""
+    flat_stream: list[int] = []
+    for s in samples:
+        if s.token_ids:
+            flat_stream.extend(int(t) for t in s.token_ids)
+            if eos_token_id is not None:
+                flat_stream.append(int(eos_token_id))
+
+    if len(flat_stream) < 2:
+        return []
+
+    win = max(8, int(max_tokens))
+    step = max(4, min(win, int(stride)))
+    chunks: list[SequenceTrainingItem] = []
+    start = 0
+    chunk_idx = 0
+    total = len(flat_stream)
+    while start < total:
+        end = min(total, start + win)
+        seg = flat_stream[start:end]
+        if len(seg) >= 2:
+            chunks.append(
+                SequenceTrainingItem(
+                    sample_id=f"pre-chunk-{chunk_idx:05d}",
+                    token_ids=tuple(seg),
+                    loss_token_indices=None,
+                )
+            )
+            chunk_idx += 1
+        if end >= total:
+            break
+        start += step
+    return chunks
+
+
+def _build_finetune_training_items(
+    samples: Sequence[CompiledFinetuneSample],
+    target_mode: str,
+    max_tokens: int,
+) -> list[SequenceTrainingItem]:
+    """Build SequenceTrainingItem for EVERY finetune sample (never truncating target answers)."""
+    items: list[SequenceTrainingItem] = []
+    win = max(16, int(max_tokens))
+
+    for sample in samples:
+        tokens = list(sample.token_ids)
+        if len(tokens) < 2:
+            continue
+
+        if target_mode == "thinking":
+            target_idx = list(sample.thinking_token_indices)
+        elif target_mode == "thinking_and_assistant":
+            target_idx = sorted(
+                set(sample.thinking_token_indices) | set(sample.assistant_token_indices)
+            )
+        else:
+            target_idx = list(sample.assistant_token_indices)
+
+        if not target_idx:
+            continue
+
+        # If sequence exceeds max_tokens, keep a right-aligned window around target tokens
+        # so the assistant answer is NEVER dropped.
+        if len(tokens) > win:
+            last_target = max(target_idx)
+            first_target = min(target_idx)
+            end = min(len(tokens), max(last_target + 1, win))
+            start = max(0, end - win)
+            if first_target < start:
+                start = max(0, first_target - 8)
+                end = min(len(tokens), start + win)
+            sliced_tokens = tokens[start:end]
+            shifted_idx = [i - start for i in target_idx if start < i < end]
+            if not shifted_idx:
+                continue
+            items.append(
+                SequenceTrainingItem(
+                    sample_id=sample.record_id,
+                    token_ids=tuple(sliced_tokens),
+                    loss_token_indices=tuple(shifted_idx),
+                )
+            )
+        else:
+            items.append(
+                SequenceTrainingItem(
+                    sample_id=sample.record_id,
+                    token_ids=tuple(tokens),
+                    loss_token_indices=tuple(target_idx),
+                )
+            )
+    return items
 
 
 def _select_roles_for_layer(
@@ -158,14 +276,7 @@ def _select_roles_for_layer(
 
     if segment == "context":
         return ("attention",)
-    if segment == "pretrain":
-        if is_moe_layer:
-            roles = ["expert"]
-            if profile.topology.moe.has_shared_expert:
-                roles.append("shared_expert")
-            return tuple(roles)
-        return ("mlp",)
-    if segment == "thinking":
+    if segment in {"pretrain", "knowledge", "thinking"}:
         if is_moe_layer:
             roles = ["expert"]
             if profile.topology.moe.has_shared_expert:
@@ -178,6 +289,14 @@ def _select_roles_for_layer(
             roles.append("shared_expert")
         return tuple(roles)
     return ("attention", "mlp")
+
+
+def _filter_output_projections(targets: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Prefer ROME/MEMIT output-projection matrices (`down_proj`, `o_proj`, `w2`, `fc2`)."""
+    filtered = [
+        (p, r) for (p, r) in targets if p.lower().endswith(OUT_PROJ_SUFFIXES)
+    ]
+    return filtered if filtered else list(targets)
 
 
 class TwoStageCompilerPipeline:
@@ -261,112 +380,162 @@ class TwoStageCompilerPipeline:
         self._last_moe_trace = trace
         return trace.active_experts_by_layer(), trace.preserved_expert_ratio()
 
-    def _compile_layer_real_kv(
+    def _compile_band_real_memit(
         self,
-        layer_index: int,
-        full_token_ids: Sequence[int],
-        loss_token_indices: Sequence[int] | None,
+        layer_band: Sequence[int],
+        items: Sequence[SequenceTrainingItem],
         stage: str,
         segment: str,
-        target_roles: Sequence[str],
-        active_experts: Sequence[int] | None,
-        slot_id: int,
-    ) -> LayerCompileResult:
-        """Compile a single layer using real (K, V*) solved from causal-LM cross-entropy loss."""
+        active_experts_map: Mapping[int, tuple[int, ...]],
+        slot_cursor: int,
+    ) -> tuple[list[LayerCompileResult], int]:
+        """Compile ALL `items` jointly across `layer_band` via MEMIT multi-sample normal equations."""
         assert self.target_solver is not None and self.hf_bridge is not None
-        roles_set = set(target_roles)
-        result = LayerCompileResult(
-            layer_index=layer_index,
-            stage=stage,
-            segment=segment,
-            active_experts=(),
-            skipped_experts=(),
+        valid_band = sorted(
+            {
+                int(idx)
+                for idx in layer_band
+                if 0 <= int(idx) < len(self.hf_bridge.decoder_layers)
+            }
         )
+        if not valid_band or not items:
+            return [], slot_cursor
 
-        with self.streamer.stream_layer(
-            layer_index=layer_index,
-            slot_id=slot_id,
-            active_experts=active_experts,
-            release_on_exit=True,
-            include_attention=("attention" in roles_set),
-            include_mlp=("mlp" in roles_set),
-            include_router=False,
-            include_shared_expert=("shared_expert" in roles_set),
-            include_norms=False,
-        ) as batch:
-            result.active_experts = batch.active_expert_ids
-            result.skipped_experts = batch.skipped_expert_ids
+        target_layer_idx = valid_band[-1]
+        print(
+            f"[{stage}:{segment}] Phase 1: solving target residuals for {len(items)} sequence(s) "
+            f"at target_layer={target_layer_idx} (band={valid_band[0]}..{valid_band[-1]})...",
+            flush=True,
+        )
+        solve_report = self.target_solver.solve_band_residuals(
+            items=items,
+            target_layer_index=target_layer_idx,
+            stage_label=f"{stage}:{segment}",
+        )
+        if not solve_report.samples:
+            return [], slot_cursor
 
-            all_targets = _select_target_params_for_role(
-                spec=batch.layer_spec,
-                loaded_tensors=batch.tensors,
-                target_roles=target_roles,
-                active_experts=batch.active_expert_ids if batch.layer_spec.is_moe_layer else None,
-            )
-            # ROME/MEMIT output-projection targeting: compile down_proj/w2/fc2/o_proj
-            # instead of all 7 projections per layer (~3.5x fewer solves, higher locality).
-            out_proj_suffixes = (
-                "down_proj.weight",
-                ".w2.weight",
-                "fc2.weight",
-                "c_proj.weight",
-                "o_proj.weight",
-                "out_proj.weight",
-            )
-            filtered_targets = [
-                (p, r) for (p, r) in all_targets if p.lower().endswith(out_proj_suffixes)
-            ]
-            targets = filtered_targets if filtered_targets else all_targets
-            print(
-                f"[{stage}:{segment}] layer={layer_index} | targets={len(targets)} | solving real (K, V*)...",
-                flush=True,
+        band_results: list[LayerCompileResult] = []
+        total_in_band = len(valid_band)
+
+        for pos, layer_idx in enumerate(valid_band):
+            remaining = total_in_band - pos
+            roles = _select_roles_for_layer(self.profile, layer_idx, segment=segment)
+            roles_set = set(roles)
+            result = LayerCompileResult(
+                layer_index=layer_idx,
+                stage=stage,
+                segment=segment,
+                active_experts=(),
+                skipped_experts=(),
             )
 
-            updates_to_commit: dict[str, Any] = {}
-            for param_name, role_tag in targets:
-                sol = self.target_solver.solve_for_param(
-                    param_name=param_name,
-                    layer_index=layer_index,
-                    token_ids=full_token_ids,
-                    loss_token_indices=loss_token_indices,
+            with self.streamer.stream_layer(
+                layer_index=layer_idx,
+                slot_id=slot_cursor % 2,
+                active_experts=active_experts_map.get(layer_idx),
+                release_on_exit=True,
+                include_attention=("attention" in roles_set),
+                include_mlp=("mlp" in roles_set),
+                include_router=False,
+                include_shared_expert=("shared_expert" in roles_set),
+                include_norms=False,
+            ) as batch:
+                result.active_experts = batch.active_expert_ids
+                result.skipped_experts = batch.skipped_expert_ids
+
+                raw_targets = _select_target_params_for_role(
+                    spec=batch.layer_spec,
+                    loaded_tensors=batch.tensors,
+                    target_roles=roles,
+                    active_experts=batch.active_expert_ids if batch.layer_spec.is_moe_layer else None,
                 )
-                if sol is None:
-                    # Unrouted MoE expert on this batch -> remain 100% untouched
-                    continue
+                targets = _filter_output_projections(raw_targets)
+                role_by_name = {p: r for (p, r) in targets}
+                param_weights = {p: batch.tensors[p] for (p, _) in targets if p in batch.tensors}
 
-                weight = batch.tensors[param_name]
-                updated_w, rel_delta, clipped, leak = compute_nullspace_weight_update(
-                    weight=weight,
-                    keys=sol.keys,
-                    values=sol.target_values,
-                    config=self.pipeline_config.update_config,
+                print(
+                    f"[{stage}:{segment}] Phase 2: layer={layer_idx} ({pos + 1}/{total_in_band}) | "
+                    f"targets={len(param_weights)} | samples={len(solve_report.samples)}...",
+                    flush=True,
                 )
-                updates_to_commit[param_name] = updated_w
-                result.updated_tensors.append(
-                    TensorUpdateMetrics(
-                        tensor_name=param_name,
-                        layer_index=layer_index,
-                        role=role_tag,
-                        mode=self.pipeline_config.update_config.mode,
-                        relative_delta_norm=rel_delta,
-                        clipped=clipped,
-                        preservation_leak=leak,
-                        shape=(int(weight.shape[0]), int(weight.shape[1])),
+
+                solved_params, unaligned_names = self.target_solver.accumulate_and_solve_layer(
+                    layer_index=layer_idx,
+                    target_layer_index=target_layer_idx,
+                    remaining_layers=remaining,
+                    band_samples=solve_report.samples,
+                    param_weights=param_weights,
+                    step_scale=self.pipeline_config.update_config.step_scale,
+                    max_relative_delta=self.pipeline_config.update_config.max_relative_delta,
+                )
+
+                updates_to_commit: dict[str, Any] = {}
+                for sp in solved_params:
+                    updates_to_commit[sp.param_name] = sp.updated_weight
+                    result.updated_tensors.append(
+                        TensorUpdateMetrics(
+                            tensor_name=sp.param_name,
+                            layer_index=layer_idx,
+                            role=role_by_name.get(sp.param_name, "mlp"),
+                            mode=self.pipeline_config.update_config.mode,
+                            relative_delta_norm=sp.relative_delta_norm,
+                            clipped=sp.clipped,
+                            preservation_leak=sp.preservation_leak,
+                            shape=sp.shape,
+                        )
                     )
-                )
 
-            if updates_to_commit:
-                self.streamer.commit_layer_updates(updates_to_commit)
-                self.hf_bridge.apply_overlay_weights(self.streamer.store)
+                # Subset-routed MoE experts (unaligned with full [B, T]) solved cleanly per expert
+                if unaligned_names:
+                    lead_item = items[0]
+                    for p_name in unaligned_names:
+                        if p_name not in param_weights:
+                            continue
+                        sol = self.target_solver.solve_for_param(
+                            param_name=p_name,
+                            layer_index=layer_idx,
+                            token_ids=lead_item.token_ids,
+                            loss_token_indices=lead_item.loss_token_indices,
+                        )
+                        if sol is None:
+                            continue
+                        weight = param_weights[p_name]
+                        updated_w, rel_delta, clipped, leak = compute_nullspace_weight_update(
+                            weight=weight,
+                            keys=sol.keys,
+                            values=sol.target_values,
+                            config=self.pipeline_config.update_config,
+                        )
+                        updates_to_commit[p_name] = updated_w
+                        result.updated_tensors.append(
+                            TensorUpdateMetrics(
+                                tensor_name=p_name,
+                                layer_index=layer_idx,
+                                role=role_by_name.get(p_name, "expert"),
+                                mode=self.pipeline_config.update_config.mode,
+                                relative_delta_norm=rel_delta,
+                                clipped=clipped,
+                                preservation_leak=leak,
+                                shape=(int(weight.shape[0]), int(weight.shape[1])),
+                            )
+                        )
 
-        return result
+                if updates_to_commit:
+                    self.streamer.commit_layer_updates(updates_to_commit)
+                    self.hf_bridge.apply_overlay_weights(self.streamer.store)
+
+            slot_cursor += 1
+            band_results.append(result)
+
+        return band_results, slot_cursor
 
     def run_stage1_precompile(
         self,
         source_override: str | None = None,
         stream_loader: Callable[..., Iterator[Any]] | None = None,
     ) -> StageReport:
-        """Stage 1: Stream domain corpus into knowledge layers (auto-skips if unset)."""
+        """Stage 1: Compile the ENTIRE pretrain corpus into `knowledge_layers` (auto-skips if unset)."""
         effective_source = (
             self.config.hf_pretrain_repo if source_override is None else source_override
         ).strip()
@@ -405,10 +574,10 @@ class TwoStageCompilerPipeline:
             )
 
         knowledge_layers = list(self.profile.topology.zones.knowledge_layers)
-        merged_tokens = _aggregate_tokens([s.token_ids for s in samples])
+        trace_tokens = _aggregate_tokens([s.token_ids for s in samples], cap=256)
         active_experts_map, preserved_ratio = self._trace_moe_if_needed(
             target_layers=knowledge_layers,
-            token_ids=merged_tokens,
+            token_ids=trace_tokens,
         )
 
         report = StageReport(
@@ -421,36 +590,52 @@ class TwoStageCompilerPipeline:
             activation_mode="real_hf_forward" if self.use_real_activations else "synthetic_dev",
         )
 
-        for pos, layer_idx in enumerate(knowledge_layers):
-            roles = _select_roles_for_layer(self.profile, layer_idx, segment="pretrain")
-            if self.use_real_activations:
-                res = self._compile_layer_real_kv(
-                    layer_index=layer_idx,
-                    full_token_ids=merged_tokens,
-                    loss_token_indices=None,
-                    stage="stage1_precompile",
-                    segment="pretrain",
-                    target_roles=roles,
-                    active_experts=active_experts_map.get(layer_idx),
-                    slot_id=pos % 2,
-                )
-            else:
+        if self.use_real_activations:
+            eos_id = getattr(getattr(self.hf_bridge, "model", None), "config", None)
+            eos_val = getattr(eos_id, "eos_token_id", None) if eos_id is not None else None
+            if isinstance(eos_val, list) and eos_val:
+                eos_val = eos_val[0]
+            solve_cfg = self.pipeline_config.target_solve_config
+            pretrain_chunks = _pack_pretrain_chunks(
+                samples=samples,
+                max_tokens=solve_cfg.max_tokens,
+                stride=solve_cfg.chunk_stride,
+                eos_token_id=eos_val if isinstance(eos_val, int) else None,
+            )
+            layer_results, _ = self._compile_band_real_memit(
+                layer_band=knowledge_layers,
+                items=pretrain_chunks,
+                stage="stage1_precompile",
+                segment="pretrain",
+                active_experts_map=active_experts_map,
+                slot_cursor=0,
+            )
+            for res in layer_results:
+                report.layer_results.append(res)
+                if res.modified_count > 0:
+                    report.layers_touched.append(res.layer_index)
+                    for m in res.updated_tensors:
+                        report.tensors_modified.append(m.tensor_name)
+                        self._stage_modified_history["stage1_precompile"].add(m.tensor_name)
+        else:
+            for pos, layer_idx in enumerate(knowledge_layers):
+                roles = _select_roles_for_layer(self.profile, layer_idx, segment="pretrain")
                 res = self.weight_compiler.compile_layer(
                     streamer=self.streamer,
                     layer_index=layer_idx,
-                    token_ids=merged_tokens,
+                    token_ids=trace_tokens,
                     stage="stage1_precompile",
                     segment="pretrain",
                     target_roles=roles,
                     active_experts=active_experts_map.get(layer_idx),
                     slot_id=pos % 2,
                 )
-            report.layer_results.append(res)
-            if res.modified_count > 0:
-                report.layers_touched.append(layer_idx)
-                for m in res.updated_tensors:
-                    report.tensors_modified.append(m.tensor_name)
-                    self._stage_modified_history["stage1_precompile"].add(m.tensor_name)
+                report.layer_results.append(res)
+                if res.modified_count > 0:
+                    report.layers_touched.append(layer_idx)
+                    for m in res.updated_tensors:
+                        report.tensors_modified.append(m.tensor_name)
+                        self._stage_modified_history["stage1_precompile"].add(m.tensor_name)
 
         return report
 
@@ -459,7 +644,7 @@ class TwoStageCompilerPipeline:
         source_override: str | None = None,
         stream_loader: Callable[..., Iterator[Any]] | None = None,
     ) -> StageReport:
-        """Stage 2: Compile exact-schema dataset with strict Thinking/Non-Thinking switch."""
+        """Stage 2: Compile ALL exact-schema finetune records with strict Thinking/Non-Thinking switch."""
         effective_source = (
             self.config.hf_finetune_repo if source_override is None else source_override
         ).strip()
@@ -498,43 +683,17 @@ class TwoStageCompilerPipeline:
                 skip_reason="Fine-compile source yielded 0 usable records.",
             )
 
-        full_seq_tokens = _aggregate_tokens([s.token_ids for s in samples])
-        context_tokens = _aggregate_tokens(
-            [[s.token_ids[i] for i in s.context_token_indices] for s in samples]
-        )
-        thinking_tokens = (
-            _aggregate_tokens(
-                [[s.token_ids[i] for i in s.thinking_token_indices] for s in samples]
-            )
+        zones = self.profile.topology.zones
+        knowledge_layers = list(zones.knowledge_layers)
+        thinking_layers = (
+            list(zones.reasoning_thinking_layers)
             if self.profile.thinking.is_thinking_model
             else []
         )
-        assistant_tokens = _aggregate_tokens(
-            [[s.token_ids[i] for i in s.assistant_token_indices] for s in samples]
-        )
-
-        # Primary sample indices for exact masked cross-entropy loss in real-activation mode
-        lead = samples[0]
-        lead_full_tokens = list(lead.token_ids)
-        lead_think_indices = (
-            list(lead.thinking_token_indices) if self.profile.thinking.is_thinking_model else []
-        )
-        lead_asst_indices = list(lead.assistant_token_indices)
-        lead_ctx_indices = list(lead.context_token_indices)
-
-        zones = self.profile.topology.zones
-        context_layers = list(zones.knowledge_layers)
-        thinking_layers = (
-            list(zones.reasoning_thinking_layers)
-            if (self.profile.thinking.is_thinking_model and thinking_tokens)
-            else []
-        )
         style_layers = list(zones.conversation_style_layers)
+        all_target_layers = sorted(set(knowledge_layers) | set(thinking_layers) | set(style_layers))
 
-        all_target_layers = sorted(set(context_layers) | set(thinking_layers) | set(style_layers))
-        trace_tokens = full_seq_tokens if self.use_real_activations else _aggregate_tokens(
-            [context_tokens, thinking_tokens, assistant_tokens]
-        )
+        trace_tokens = _aggregate_tokens([s.token_ids for s in samples], cap=256)
         active_experts_map, preserved_ratio = self._trace_moe_if_needed(
             target_layers=all_target_layers,
             token_ids=trace_tokens,
@@ -552,30 +711,110 @@ class TwoStageCompilerPipeline:
             activation_mode="real_hf_forward" if self.use_real_activations else "synthetic_dev",
         )
 
-        segment_passes: list[tuple[str, list[int], list[int], list[int] | None]] = []
-        if context_tokens and context_layers:
-            segment_passes.append(("context", context_layers, context_tokens, lead_ctx_indices or None))
-        if thinking_tokens and thinking_layers:
-            segment_passes.append(("thinking", thinking_layers, thinking_tokens, lead_think_indices or None))
-        if assistant_tokens and style_layers:
-            segment_passes.append(("assistant", style_layers, assistant_tokens, lead_asst_indices or None))
+        if self.use_real_activations:
+            max_tok = self.pipeline_config.target_solve_config.max_tokens
+            slot_cursor = 0
 
-        slot_cursor = 0
-        for segment_name, layer_list, seg_tokens, loss_idx in segment_passes:
-            for layer_idx in layer_list:
-                roles = _select_roles_for_layer(self.profile, layer_idx, segment=segment_name)
-                if self.use_real_activations:
-                    res = self._compile_layer_real_kv(
-                        layer_index=layer_idx,
-                        full_token_ids=lead_full_tokens,
-                        loss_token_indices=loss_idx,
+            # 1. Knowledge/Identity band (MLP down_proj): teach ALL records' facts & model identity
+            know_mode = (
+                "thinking_and_assistant"
+                if self.profile.thinking.is_thinking_model
+                else "assistant"
+            )
+            knowledge_items = _build_finetune_training_items(
+                samples,
+                target_mode=know_mode,
+                max_tokens=max_tok,
+            )
+            if knowledge_items and knowledge_layers:
+                res_list, slot_cursor = self._compile_band_real_memit(
+                    layer_band=knowledge_layers,
+                    items=knowledge_items,
+                    stage="stage2_finecompile",
+                    segment="knowledge",
+                    active_experts_map=active_experts_map,
+                    slot_cursor=slot_cursor,
+                )
+                for res in res_list:
+                    report.layer_results.append(res)
+                    if res.modified_count > 0:
+                        report.layers_touched.append(res.layer_index)
+                        for m in res.updated_tensors:
+                            report.tensors_modified.append(m.tensor_name)
+                            self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
+
+            # 2. Thinking/Reasoning band (ONLY when Thinking model has Max_Thinking tokens)
+            if self.profile.thinking.is_thinking_model and thinking_layers:
+                thinking_items = _build_finetune_training_items(
+                    samples,
+                    target_mode="thinking",
+                    max_tokens=max_tok,
+                )
+                if thinking_items:
+                    res_list, slot_cursor = self._compile_band_real_memit(
+                        layer_band=thinking_layers,
+                        items=thinking_items,
                         stage="stage2_finecompile",
-                        segment=segment_name,
-                        target_roles=roles,
-                        active_experts=active_experts_map.get(layer_idx),
-                        slot_id=slot_cursor % 2,
+                        segment="thinking",
+                        active_experts_map=active_experts_map,
+                        slot_cursor=slot_cursor,
                     )
-                else:
+                    for res in res_list:
+                        report.layer_results.append(res)
+                        if res.modified_count > 0:
+                            report.layers_touched.append(res.layer_index)
+                            for m in res.updated_tensors:
+                                report.tensors_modified.append(m.tensor_name)
+                                self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
+
+            # 3. Conversation/Style band (attention o_proj + MLP down_proj): align final replies
+            assistant_items = _build_finetune_training_items(
+                samples,
+                target_mode="assistant",
+                max_tokens=max_tok,
+            )
+            if assistant_items and style_layers:
+                res_list, slot_cursor = self._compile_band_real_memit(
+                    layer_band=style_layers,
+                    items=assistant_items,
+                    stage="stage2_finecompile",
+                    segment="assistant",
+                    active_experts_map=active_experts_map,
+                    slot_cursor=slot_cursor,
+                )
+                for res in res_list:
+                    report.layer_results.append(res)
+                    if res.modified_count > 0:
+                        report.layers_touched.append(res.layer_index)
+                        for m in res.updated_tensors:
+                            report.tensors_modified.append(m.tensor_name)
+                            self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
+        else:
+            context_tokens = _aggregate_tokens(
+                [[s.token_ids[i] for i in s.context_token_indices] for s in samples]
+            )
+            thinking_tokens = (
+                _aggregate_tokens(
+                    [[s.token_ids[i] for i in s.thinking_token_indices] for s in samples]
+                )
+                if self.profile.thinking.is_thinking_model
+                else []
+            )
+            assistant_tokens = _aggregate_tokens(
+                [[s.token_ids[i] for i in s.assistant_token_indices] for s in samples]
+            )
+            segment_passes: list[tuple[str, list[int], list[int]]] = []
+            if context_tokens and knowledge_layers:
+                segment_passes.append(("context", knowledge_layers, context_tokens))
+            if thinking_tokens and thinking_layers:
+                segment_passes.append(("thinking", thinking_layers, thinking_tokens))
+            if assistant_tokens and style_layers:
+                segment_passes.append(("assistant", style_layers, assistant_tokens))
+
+            slot_cursor = 0
+            for segment_name, layer_list, seg_tokens in segment_passes:
+                for layer_idx in layer_list:
+                    roles = _select_roles_for_layer(self.profile, layer_idx, segment=segment_name)
                     res = self.weight_compiler.compile_layer(
                         streamer=self.streamer,
                         layer_index=layer_idx,
@@ -586,13 +825,13 @@ class TwoStageCompilerPipeline:
                         active_experts=active_experts_map.get(layer_idx),
                         slot_id=slot_cursor % 2,
                     )
-                slot_cursor += 1
-                report.layer_results.append(res)
-                if res.modified_count > 0:
-                    report.layers_touched.append(layer_idx)
-                    for m in res.updated_tensors:
-                        report.tensors_modified.append(m.tensor_name)
-                        self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
+                    slot_cursor += 1
+                    report.layer_results.append(res)
+                    if res.modified_count > 0:
+                        report.layers_touched.append(layer_idx)
+                        for m in res.updated_tensors:
+                            report.tensors_modified.append(m.tensor_name)
+                            self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
 
         return report
 

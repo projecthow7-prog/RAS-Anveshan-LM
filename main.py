@@ -2,11 +2,11 @@
 
 Connects all 8 Subsystems cleanly:
   1. Config (.env) + Device & Environment Probe
-  2. HF Auth + Model Fetcher + Dataset Streamer
+  2. HF Auth + Model Fetcher + Dataset Streamer (Zero Hard Data Limits)
   3. Micro-Plugin Adapter Registry + Universal Model Scanner -> artifacts/model_profile.json
   4. Exact-Schema Dataset & ChatTemplate Compiler (Thinking/Non-Thinking Switch)
-  5. Zero-Leak Layer-by-Layer Double-Buffered RAM/VRAM & MoE Streamer + HFForwardBridge
-  6. Two-Stage Weight Compiler (Real K,V* Solver) + Micro-Polish + Anti-Parrot Verification Gate
+  5. Zero-Leak Layer-by-Layer Double-Buffered RAM/VRAM & MoE Streamer + VRAM-Aware HFForwardBridge
+  6. Production Multi-Sample MEMIT Compiler + Micro-Polish + Anti-Parrot Verification Gate
   7. Dual Control Interface (Local CLI vs Admin-Locked Telegram Bot Terminal)
   8. Verification-Gated Sharded Safetensors Exporter & Resumable HF Auto-Uploader
 """
@@ -17,6 +17,7 @@ import argparse
 from contextlib import nullcontext
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
@@ -93,20 +94,36 @@ class OrchestratorRunResult:
         }
 
 
-def _collect_verification_cases_from_finetune(
+def _evenly_spaced_subset(items: Sequence[Any], max_count: int) -> list[Any]:
+    if len(items) <= max_count:
+        return list(items)
+    if max_count <= 1:
+        return [items[0]]
+    step = (len(items) - 1) / float(max_count - 1)
+    indices = sorted({int(round(i * step)) for i in range(max_count)})
+    return [items[idx] for idx in indices]
+
+
+def _collect_eval_records_and_cases(
     config: AvishkarConfig,
     is_thinking_model: bool = True,
-    max_samples: int = 3,
-) -> list[VerificationCase]:
-    """Sample Stage 2 records to build Anti-Parrot probe cases."""
-    raw_rows: list[dict[str, str]] = []
+    max_finetune_records: int | None = None,
+    max_probe_samples: int = 4,
+    max_ppl_samples: int = 16,
+) -> tuple[list[VerificationCase], list[Any]]:
+    """Sample evenly across the ENTIRE Stage 2 dataset for Anti-Parrot & PPL verification."""
+    all_records: list[Any] = []
     if config.has_finetune_stage:
-        for rec in stream_finetune_dataset(config, max_records=max_samples):
-            raw_rows.append(rec.to_schema_dict())
+        for rec in stream_finetune_dataset(config, max_records=max_finetune_records):
+            all_records.append(rec)
+
+    ppl_records = _evenly_spaced_subset(all_records, max_ppl_samples)
+    probe_records = _evenly_spaced_subset(all_records, max_probe_samples)
+    raw_rows = [r.to_schema_dict() for r in probe_records]
 
     cases = build_default_verification_cases(
         raw_rows,
-        max_cases_per_category=max_samples,
+        max_cases_per_category=max_probe_samples,
         is_thinking_model=is_thinking_model,
     )
     if not cases:
@@ -118,14 +135,14 @@ def _collect_verification_cases_from_finetune(
                 expected_keywords=("compiled", "weights", "verified"),
             )
         ]
-    return cases
+    return cases, ppl_records
 
 
 def _build_real_hf_responder(
     bridge: HFForwardBridge,
     streamer: LayerStreamer,
     profile: ModelProfile,
-    max_new_tokens: int = 24,
+    max_new_tokens: int = 96,
 ) -> Callable[[str | VerificationCase], str]:
     """Real responder that applies compiled overlay weights and runs `model.generate()`."""
     template_engine = ChatTemplateEngine(profile)
@@ -145,6 +162,7 @@ def _build_real_hf_responder(
             prompt=formatted,
             max_new_tokens=max_new_tokens,
             do_sample=False,
+            strip_eos=True,
         )
         return generated_text
 
@@ -178,6 +196,24 @@ def _build_synthetic_dev_responder(
         return body
 
     return _respond
+
+
+def _measure_mean_dataset_perplexity(
+    bridge: HFForwardBridge,
+    eval_items: Sequence[tuple[list[int], list[int] | None]],
+) -> float:
+    losses: list[float] = []
+    for tok_ids, tgt_idx in eval_items:
+        loss_val, _ = bridge.compute_sequence_loss_and_perplexity(
+            tok_ids,
+            target_token_indices=tgt_idx,
+        )
+        if math.isfinite(loss_val):
+            losses.append(loss_val)
+    if not losses:
+        return 10.0
+    mean_loss = sum(losses) / len(losses)
+    return math.exp(min(20.0, mean_loss))
 
 
 def run_avishkar_pipeline(
@@ -262,6 +298,16 @@ def run_avishkar_pipeline(
             else (config.artifacts_dir / "compiled_export")
         )
 
+        effective_update_cfg = (
+            update_config
+            if update_config is not None
+            else (
+                WeightUpdateConfig(mode=compile_mode, step_scale=1.0, max_relative_delta=0.075)
+                if use_real_bridge
+                else WeightUpdateConfig(mode=compile_mode)
+            )
+        )
+
         with LayerStreamer(manifest, model_profile, memory_pool) as streamer:
             pipeline = TwoStageCompilerPipeline(
                 config=config,
@@ -271,11 +317,7 @@ def run_avishkar_pipeline(
                     max_pretrain_records=max_pretrain_records,
                     max_finetune_records=max_finetune_records,
                     synthetic_dev=synthetic_dev,
-                    update_config=(
-                        update_config
-                        if update_config is not None
-                        else WeightUpdateConfig(mode=compile_mode)
-                    ),
+                    update_config=effective_update_cfg,
                     target_solve_config=(
                         target_solve_config
                         if target_solve_config is not None
@@ -285,44 +327,47 @@ def run_avishkar_pipeline(
                 hf_bridge=hf_bridge,
             )
 
-            # Capture real base perplexity on lead Stage 2 sequence BEFORE compilation
-            eval_token_ids: list[int] | None = None
-            eval_target_indices: list[int] | None = None
+            cases, ppl_records = _collect_eval_records_and_cases(
+                config,
+                is_thinking_model=model_profile.thinking.is_thinking_model,
+                max_finetune_records=max_finetune_records,
+            )
+
+            # Measure real base perplexity across evenly spaced samples from the ENTIRE dataset
+            eval_items: list[tuple[list[int], list[int] | None]] = []
             base_ppl: float | None = None
-            if hf_bridge is not None and config.has_finetune_stage:
-                first_recs = list(stream_finetune_dataset(config, max_records=1))
-                if first_recs:
-                    lead_compiled = pipeline.dataset_compiler.compile_finetune_record(first_recs[0])
-                    eval_token_ids = list(lead_compiled.token_ids)
-                    eval_target_indices = list(lead_compiled.assistant_token_indices) or None
-                    _, base_ppl = hf_bridge.compute_sequence_loss_and_perplexity(
-                        eval_token_ids,
-                        target_token_indices=eval_target_indices,
+            if hf_bridge is not None and ppl_records:
+                for rec in ppl_records:
+                    compiled_rec = pipeline.dataset_compiler.compile_finetune_record(rec)
+                    eval_items.append(
+                        (
+                            list(compiled_rec.token_ids),
+                            list(compiled_rec.assistant_token_indices) or None,
+                        )
                     )
+                base_ppl = _measure_mean_dataset_perplexity(hf_bridge, eval_items)
 
             compile_report = pipeline.run()
             run_result.compile_report = compile_report
 
-            # --- Verification Gate (Anti-Parrot Multi-Hop + Real Perplexity + Micro-Polish) ---
-            cases = _collect_verification_cases_from_finetune(
-                config,
-                is_thinking_model=model_profile.thinking.is_thinking_model,
-            )
+            # --- Verification Gate (Anti-Parrot Multi-Hop + Multi-Sample Real PPL + Micro-Polish) ---
             if hf_bridge is not None:
-                live_responder = _build_real_hf_responder(hf_bridge, streamer, model_profile)
+                live_responder = _build_real_hf_responder(
+                    hf_bridge,
+                    streamer,
+                    model_profile,
+                    max_new_tokens=96,
+                )
             else:
                 live_responder = _build_synthetic_dev_responder(streamer, model_profile)
 
             eval_responder = custom_responder if custom_responder is not None else live_responder
 
             perplexity_fn: Callable[[LayerStreamer], tuple[float, float]] | None = None
-            if hf_bridge is not None and eval_token_ids is not None and base_ppl is not None:
+            if hf_bridge is not None and eval_items and base_ppl is not None:
                 def _real_perplexity_fn(active_streamer: LayerStreamer) -> tuple[float, float]:
                     hf_bridge.apply_overlay_weights(active_streamer.store)
-                    _, compiled_ppl = hf_bridge.compute_sequence_loss_and_perplexity(
-                        eval_token_ids,
-                        target_token_indices=eval_target_indices,
-                    )
+                    compiled_ppl = _measure_mean_dataset_perplexity(hf_bridge, eval_items)
                     return base_ppl, compiled_ppl
 
                 perplexity_fn = _real_perplexity_fn
@@ -464,8 +509,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="add",
         help="Weight update mode for null-space compiler",
     )
-    parser.add_argument("--max-pretrain", type=int, default=None, help="Cap Stage 1 records")
-    parser.add_argument("--max-finetune", type=int, default=None, help="Cap Stage 2 records")
+    parser.add_argument("--max-pretrain", type=int, default=None, help="Optional cap on Stage 1 records (default: ALL)")
+    parser.add_argument("--max-finetune", type=int, default=None, help="Optional cap on Stage 2 records (default: ALL)")
+    parser.add_argument("--solve-steps", type=int, default=16, help="Residual optimization steps per mini-batch")
+    parser.add_argument("--batch-size", type=int, default=8, help="Mini-batch size for multi-sample MEMIT solver")
+    parser.add_argument("--step-scale", type=float, default=1.0, help="Scaling multiplier for closed-form ΔW")
+    parser.add_argument(
+        "--max-relative-delta",
+        type=float,
+        default=0.075,
+        help="Per-tensor Frobenius norm cap (kept safely under VerificationGate drift ceiling)",
+    )
     parser.add_argument(
         "--json-summary",
         action="store_true",
@@ -476,6 +530,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    update_cfg = (
+        WeightUpdateConfig(mode=args.mode)
+        if args.synthetic_dev
+        else WeightUpdateConfig(
+            mode=args.mode,
+            step_scale=args.step_scale,
+            max_relative_delta=args.max_relative_delta,
+        )
+    )
+    solve_cfg = TargetValueSolveConfig(
+        steps=args.solve_steps,
+        batch_size=args.batch_size,
+    )
     result = run_avishkar_pipeline(
         env_file=args.env_file,
         scan_only=args.scan_only,
@@ -487,6 +554,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         compile_mode=args.mode,
         max_pretrain_records=args.max_pretrain,
         max_finetune_records=args.max_finetune,
+        update_config=update_cfg,
+        target_solve_config=solve_cfg,
     )
     if args.json_summary:
         print(json.dumps(result.to_dict(), indent=2))

@@ -1,11 +1,14 @@
-"""Low-VRAM sequential-offload Hugging Face forward & generation bridge.
+"""VRAM-aware Hugging Face forward, compilation & generation bridge.
 
-Keeps the full `transformers` model resident in CPU RAM (`float32` for safe
-autograd compatibility) and streams only the currently executing decoder layer
-onto the target accelerator (`cuda`/`rocm`/`mps`) during `no_grad` inference,
-immediately offloading back to CPU and flushing accelerator cache after each
-layer. During autograd (`TargetValueSolver`), keeps computation cleanly on CPU
-to prevent cross-device backward mismatches or unsupported CPU Half ops.
+Adaptive Memory Policy:
+- If the model fits safely inside available accelerator VRAM (with >= 3x
+  headroom for activations & residuals, e.g., 0.5B–3B on T4/L4/A100), keeps
+  the model resident on `target_device` for 30x+ faster compilation and
+  KV-cached generation.
+- For larger models that exceed safe VRAM headroom (e.g., 7B–70B on T4),
+  keeps the model in CPU RAM and streams only the active decoder layer onto
+  `target_device` via forward pre/post hooks, immediately offloading and
+  flushing cache after each layer.
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ import math
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-from core.device_probe import DeviceProfile
+from core.device_probe import BYTES_PER_GB, DeviceProfile
 from runtime.layer_streamer import SafeTensorMmapStore
 from runtime.memory_pool import flush_accelerator_cache
 from scanner.model_scanner import KNOWN_THINKING_TAG_PAIRS
@@ -125,7 +128,7 @@ def _move_structure_to_device(obj: Any, device: str, torch_mod: Any) -> Any:
 
 
 class HFForwardBridge:
-    """Low-VRAM sequential-offload bridge wrapping a real Hugging Face CausalLM."""
+    """VRAM-aware forward & generation bridge wrapping a real Hugging Face CausalLM."""
 
     def __init__(
         self,
@@ -145,9 +148,8 @@ class HFForwardBridge:
             if (device_profile is not None and device_profile.torch_device)
             else "cpu"
         )
-        self.use_layer_offload = self.target_device != "cpu"
 
-        # Keep CPU-resident weights in float32 so autograd passes never hit unsupported CPU Half ops.
+        # Load onto CPU RAM first so we can measure exact weight footprint before GPU placement
         dtype = torch_dtype if torch_dtype is not None else torch.float32
         load_kwargs: dict[str, Any] = {
             "low_cpu_mem_usage": True,
@@ -173,9 +175,40 @@ class HFForwardBridge:
                 f"Failed to load AutoModelForCausalLM from '{self.model_dir}': {exc}"
             ) from exc
 
-        self.model.to("cpu")
         self.model.eval()
         self.decoder_layers = find_decoder_layers(self.model)
+
+        # Adaptive GPU residency vs Low-VRAM sequential layer offload
+        model_bytes = sum(p.numel() * p.element_size() for p in self.model.parameters())
+        free_vram_gb = (
+            float(device_profile.effective_vram_gb)
+            if device_profile is not None
+            else 0.0
+        )
+        free_vram_bytes = int(free_vram_gb * BYTES_PER_GB)
+        can_fit_gpu = (
+            self.target_device != "cpu"
+            and free_vram_bytes > 0
+            and int(model_bytes * 3.0) < free_vram_bytes
+        )
+
+        if can_fit_gpu:
+            self.model.to(self.target_device)
+            self.use_layer_offload = False
+            print(
+                f"[HFBridge] Model ({model_bytes / BYTES_PER_GB:.2f} GB) fits safely in "
+                f"{self.target_device} ({free_vram_gb:.2f} GB VRAM) -> GPU-resident mode enabled.",
+                flush=True,
+            )
+        else:
+            self.model.to("cpu")
+            self.use_layer_offload = self.target_device != "cpu"
+            if self.use_layer_offload:
+                print(
+                    f"[HFBridge] Model ({model_bytes / BYTES_PER_GB:.2f} GB) exceeds safe GPU headroom "
+                    f"({free_vram_gb:.2f} GB) -> Low-VRAM sequential layer-offload mode enabled.",
+                    flush=True,
+                )
 
         self.tokenizer: Any = None
         try:
@@ -212,10 +245,12 @@ class HFForwardBridge:
         modules = dict(self.model.named_modules())
         if module_name in modules:
             return module_name, modules[module_name]
-        raise HFBridgeError(f"Module '{module_name}' (from '{param_or_module_name}') not found in model.")
+        raise HFBridgeError(
+            f"Module '{module_name}' (from '{param_or_module_name}') not found in model."
+        )
 
     def apply_overlay_weights(self, store: SafeTensorMmapStore) -> int:
-        """Apply modified overlay tensors from SafeTensorMmapStore onto the CPU model."""
+        """Apply modified overlay tensors from SafeTensorMmapStore onto the active model."""
         dirty = store.dirty_tensor_names
         if not dirty:
             return 0
@@ -252,7 +287,7 @@ class HFForwardBridge:
 
     @contextmanager
     def sequential_layer_offload(self) -> Iterator[None]:
-        """Stream only the active decoder layer onto target_device during no_grad inference."""
+        """Stream only the active decoder layer onto target_device during low-VRAM no_grad runs."""
         if (
             not self.use_layer_offload
             or not self.decoder_layers
@@ -305,7 +340,7 @@ class HFForwardBridge:
             cleaned = (cleaned + [1, 2])[:2]
         return cleaned
 
-    def encode_text(self, text: str, max_length: int = 256) -> list[int]:
+    def encode_text(self, text: str, max_length: int = 512) -> list[int]:
         if self.tokenizer is not None:
             try:
                 ids = self.tokenizer.encode(text, add_special_tokens=True)
@@ -316,10 +351,15 @@ class HFForwardBridge:
         raw = [int(b) for b in text.encode("utf-8")[:max_length]]
         return self._sanitize_token_ids(raw)
 
-    def decode_tokens(self, token_ids: Sequence[int]) -> str:
+    def decode_tokens(self, token_ids: Sequence[int], strip_eos: bool = False) -> str:
         if self.tokenizer is not None:
             try:
-                return str(self.tokenizer.decode(list(token_ids), skip_special_tokens=False))
+                text = str(self.tokenizer.decode(list(token_ids), skip_special_tokens=False))
+                if strip_eos:
+                    eos_str = getattr(self.tokenizer, "eos_token", None)
+                    if isinstance(eos_str, str) and eos_str and text.endswith(eos_str):
+                        text = text[: -len(eos_str)].rstrip()
+                return text
             except Exception:
                 pass
         return " ".join(f"tok_{int(t)}" for t in token_ids)
@@ -330,9 +370,10 @@ class HFForwardBridge:
         layer_indices: Sequence[int] | None = None,
         target_token_indices: Sequence[int] | None = None,
     ) -> ForwardCaptureResult:
-        """Run a low-VRAM forward pass and capture real hidden states & MoE router logits."""
+        """Run a forward pass and capture real hidden states & MoE router logits."""
         ids = self._sanitize_token_ids(token_ids)
-        input_ids = self.torch.tensor([ids], dtype=self.torch.long, device="cpu")
+        dev = self.model_device
+        input_ids = self.torch.tensor([ids], dtype=self.torch.long, device=dev)
         wanted_layers = (
             set(range(len(self.decoder_layers)))
             if layer_indices is None
@@ -381,7 +422,7 @@ class HFForwardBridge:
 
         loss_val = self._compute_masked_ce_loss(
             logits=logits,
-            input_ids=input_ids,
+            input_ids=input_ids.to("cpu"),
             target_token_indices=target_token_indices,
         )
         ppl = math.exp(min(20.0, loss_val))
@@ -425,13 +466,14 @@ class HFForwardBridge:
     ) -> tuple[float, float]:
         """Compute real causal-LM cross-entropy loss and perplexity on `token_ids`."""
         ids = self._sanitize_token_ids(token_ids)
-        input_ids = self.torch.tensor([ids], dtype=self.torch.long, device="cpu")
+        dev = self.model_device
+        input_ids = self.torch.tensor([ids], dtype=self.torch.long, device=dev)
         with self.torch.no_grad(), self.sequential_layer_offload():
             outputs = self.model(input_ids=input_ids, use_cache=False)
             logits = outputs.logits.to("cpu", dtype=self.torch.float32)
         loss_val = self._compute_masked_ce_loss(
             logits=logits,
-            input_ids=input_ids,
+            input_ids=input_ids.to("cpu"),
             target_token_indices=target_token_indices,
         )
         return loss_val, math.exp(min(20.0, loss_val))
@@ -439,12 +481,14 @@ class HFForwardBridge:
     def generate_text(
         self,
         prompt: str,
-        max_new_tokens: int = 24,
+        max_new_tokens: int = 96,
         do_sample: bool = False,
+        strip_eos: bool = True,
     ) -> tuple[str, tuple[int, ...]]:
-        """Run real `model.generate()` with fast CPU KV-cache or safe GPU layer offload."""
-        ids = self.encode_text(prompt, max_length=256)
-        input_ids = self.torch.tensor([ids], dtype=self.torch.long, device="cpu")
+        """Run real `model.generate()` with fast KV-cache when resident on GPU/CPU."""
+        ids = self.encode_text(prompt, max_length=512)
+        dev = self.model_device
+        input_ids = self.torch.tensor([ids], dtype=self.torch.long, device=dev)
         attention_mask = self.torch.ones_like(input_ids)
         pad_id = getattr(self.model.config, "eos_token_id", None)
         if isinstance(pad_id, list) and pad_id:
@@ -462,8 +506,8 @@ class HFForwardBridge:
                 pad_token_id=int(pad_id),
             )
 
-        new_ids = tuple(int(x) for x in out_ids[0, input_ids.shape[1] :].tolist())
-        text = self.decode_tokens(new_ids)
+        new_ids = tuple(int(x) for x in out_ids[0, input_ids.shape[1] :].detach().to("cpu").tolist())
+        text = self.decode_tokens(new_ids, strip_eos=strip_eos)
         return text, new_ids
 
     def run_live_probe(
@@ -476,6 +520,7 @@ class HFForwardBridge:
             prompt=probe_prompt,
             max_new_tokens=max_new_tokens,
             do_sample=False,
+            strip_eos=False,
         )
         emitted_pair: tuple[str, str] | None = None
         for o_tag, c_tag in KNOWN_THINKING_TAG_PAIRS:
