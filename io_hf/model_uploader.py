@@ -26,6 +26,7 @@ from core.device_probe import BYTES_PER_GB
 from io_hf.hf_auth import create_hf_api, validate_repo_id
 from runtime.layer_streamer import RawTensorSlice, SafeTensorMmapStore
 from runtime.memory_pool import estimate_tensor_bytes
+from compiler.template_engine import sanitize_chat_template_vendor_identity
 from scanner.model_scanner import ModelProfile
 
 SUPPORT_FILES_TO_BUNDLE: tuple[str, ...] = (
@@ -334,6 +335,71 @@ def generate_model_card_readme(
     return "\n".join(body)
 
 
+
+def sanitize_exported_chat_templates(export_dir: Path) -> list[str]:
+    """Scrub hardcoded vendor identity defaults from exported tokenizer/chat_template files."""
+    sanitized_files: list[str] = []
+
+    tok_cfg_path = export_dir / "tokenizer_config.json"
+    if tok_cfg_path.is_file():
+        try:
+            data = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+            changed = False
+            if isinstance(data, dict) and "chat_template" in data:
+                ct = data["chat_template"]
+                if isinstance(ct, str):
+                    new_ct = sanitize_chat_template_vendor_identity(ct)
+                    if new_ct != ct:
+                        data["chat_template"] = new_ct
+                        changed = True
+                elif isinstance(ct, list):
+                    for item in ct:
+                        if isinstance(item, dict) and isinstance(item.get("template"), str):
+                            orig_t = item["template"]
+                            new_t = sanitize_chat_template_vendor_identity(orig_t)
+                            if new_t != orig_t:
+                                item["template"] = new_t
+                                changed = True
+            if changed:
+                tok_cfg_path.write_text(
+                    json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                sanitized_files.append("tokenizer_config.json")
+        except Exception:
+            pass
+
+    jinja_path = export_dir / "chat_template.jinja"
+    if jinja_path.is_file():
+        try:
+            orig = jinja_path.read_text(encoding="utf-8")
+            cleaned = sanitize_chat_template_vendor_identity(orig) or orig
+            if cleaned != orig:
+                jinja_path.write_text(cleaned, encoding="utf-8")
+                sanitized_files.append("chat_template.jinja")
+        except Exception:
+            pass
+
+    ct_json_path = export_dir / "chat_template.json"
+    if ct_json_path.is_file():
+        try:
+            data = json.loads(ct_json_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("chat_template"), str):
+                orig = data["chat_template"]
+                cleaned = sanitize_chat_template_vendor_identity(orig) or orig
+                if cleaned != orig:
+                    data["chat_template"] = cleaned
+                    ct_json_path.write_text(
+                        json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8",
+                    )
+                    sanitized_files.append("chat_template.json")
+        except Exception:
+            pass
+
+    return sanitized_files
+
+
 def export_verified_model(
     store: SafeTensorMmapStore,
     profile: ModelProfile,
@@ -410,6 +476,8 @@ def export_verified_model(
         if src_file.is_file():
             shutil.copy2(src_file, out_dir / fname)
             bundled_files.append(fname)
+
+    sanitize_exported_chat_templates(out_dir)
 
     # Save artifacts/model_profile.json (and top-level copy for convenience)
     profile_path = profile.save(out_dir / "artifacts" / "model_profile.json")

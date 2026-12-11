@@ -1,14 +1,14 @@
 """Avishkar-Core v3 — Master Orchestrator Entrypoint.
 
-Connects all 8 Subsystems cleanly:
+Connects all 8 Subsystems cleanly for Billion-to-Trillion models & Unlimited Datasets:
   1. Config (.env) + Device & Environment Probe
-  2. HF Auth + Model Fetcher + Dataset Streamer (Zero Hard Data Limits)
+  2. HF Auth + Model Fetcher + Constant-RAM Dataset Streamer (Zero Hard Data Limits)
   3. Micro-Plugin Adapter Registry + Universal Model Scanner -> artifacts/model_profile.json
-  4. Exact-Schema Dataset & ChatTemplate Compiler (Thinking/Non-Thinking Switch)
-  5. Zero-Leak Layer-by-Layer Double-Buffered RAM/VRAM & MoE Streamer + VRAM-Aware HFForwardBridge
-  6. Production Multi-Sample MEMIT Compiler + Micro-Polish + Anti-Parrot Verification Gate
+  4. Exact-Schema Dataset & Identity-Clean ChatTemplate Compiler (Thinking/Non-Thinking Switch)
+  5. Zero-Leak Layer-by-Layer Streamer + Tiered VRAM/Multi-GPU/Meta-NVMe HFForwardBridge
+  6. Suffix-Autograd & Router-Aligned MEMIT Compiler + O(k) Reservoir Eval Gate
   7. Dual Control Interface (Local CLI vs Admin-Locked Telegram Bot Terminal)
-  8. Verification-Gated Sharded Safetensors Exporter & Resumable HF Auto-Uploader
+  8. Verification-Gated Identity-Clean Sharded Safetensors Exporter & Resumable HF Auto-Uploader
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import random
+import re
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
 from compiler.stage_pipeline import (
@@ -27,7 +29,11 @@ from compiler.stage_pipeline import (
     TwoStageCompilerPipeline,
 )
 from compiler.target_value_solver import TargetValueSolveConfig
-from compiler.template_engine import ChatTemplateEngine
+from compiler.template_engine import (
+    DEFAULT_NEUTRAL_SYSTEM_PROMPT,
+    ChatTemplateEngine,
+    sanitize_chat_template_vendor_identity,
+)
 from compiler.verification_gate import (
     AntiParrotVerificationGate,
     VerificationCase,
@@ -48,13 +54,18 @@ from io_hf.model_uploader import (
     export_verified_model,
     upload_verified_export,
 )
-from runtime.hf_forward_bridge import HFForwardBridge
+from runtime.hf_forward_bridge import HFForwardBridge, VALID_EXECUTION_TIERS
 from runtime.layer_streamer import LayerStreamer
 from runtime.memory_pool import DoubleBufferPool
 from scanner.model_scanner import ModelProfile, scan_model
 from scanner.profile_reporter import save_and_report_profile
 from ui.cli_terminal import TerminalHooks
 from ui.interface_router import InterfaceRouter
+
+
+def sanitize_vendor_identity_text(text: str) -> str:
+    """Scrub hardcoded base-model vendor identity defaults from rendered prompts."""
+    return sanitize_chat_template_vendor_identity(text) or text
 
 
 @dataclass
@@ -68,6 +79,7 @@ class OrchestratorRunResult:
     manifest: ModelManifest
     model_profile: ModelProfile
     profile_artifact_path: Path
+    execution_tier: str = "none"
     compile_report: TwoStageCompilationReport | None = None
     verification_report: VerificationReport | None = None
     export_manifest: ExportManifest | None = None
@@ -82,6 +94,7 @@ class OrchestratorRunResult:
             "auth": self.auth_status.to_dict(),
             "manifest": self.manifest.to_dict(),
             "profile_artifact_path": str(self.profile_artifact_path),
+            "execution_tier": self.execution_tier,
             "is_thinking_model": self.model_profile.thinking.is_thinking_model,
             "topology_kind": self.model_profile.topology.topology_kind,
             "compile_report": self.compile_report.to_dict() if self.compile_report else None,
@@ -104,6 +117,30 @@ def _evenly_spaced_subset(items: Sequence[Any], max_count: int) -> list[Any]:
     return [items[idx] for idx in indices]
 
 
+def _reservoir_sample_finetune_records(
+    config: AvishkarConfig,
+    max_finetune_records: int | None = None,
+    reservoir_size: int = 16,
+    seed: int = 42,
+) -> tuple[list[Any], int]:
+    """O(k) RAM deterministic Algorithm-R reservoir sampling over arbitrary-length streams."""
+    rng = random.Random(seed)
+    reservoir: list[Any] = []
+    seen = 0
+    if not config.has_finetune_stage:
+        return reservoir, 0
+
+    for rec in stream_finetune_dataset(config, max_records=max_finetune_records):
+        seen += 1
+        if len(reservoir) < reservoir_size:
+            reservoir.append(rec)
+        else:
+            j = rng.randrange(seen)
+            if j < reservoir_size:
+                reservoir[j] = rec
+    return reservoir, seen
+
+
 def _collect_eval_records_and_cases(
     config: AvishkarConfig,
     is_thinking_model: bool = True,
@@ -111,14 +148,16 @@ def _collect_eval_records_and_cases(
     max_probe_samples: int = 4,
     max_ppl_samples: int = 16,
 ) -> tuple[list[VerificationCase], list[Any]]:
-    """Sample evenly across the ENTIRE Stage 2 dataset for Anti-Parrot & PPL verification."""
-    all_records: list[Any] = []
-    if config.has_finetune_stage:
-        for rec in stream_finetune_dataset(config, max_records=max_finetune_records):
-            all_records.append(rec)
+    """Sample O(k) records via Reservoir Sampling across an arbitrary-length Stage 2 stream."""
+    k_cap = max(max_ppl_samples, max_probe_samples)
+    reservoir, _ = _reservoir_sample_finetune_records(
+        config=config,
+        max_finetune_records=max_finetune_records,
+        reservoir_size=k_cap,
+    )
 
-    ppl_records = _evenly_spaced_subset(all_records, max_ppl_samples)
-    probe_records = _evenly_spaced_subset(all_records, max_probe_samples)
+    ppl_records = _evenly_spaced_subset(reservoir, max_ppl_samples)
+    probe_records = _evenly_spaced_subset(reservoir, max_probe_samples)
     raw_rows = [r.to_schema_dict() for r in probe_records]
 
     cases = build_default_verification_cases(
@@ -153,10 +192,19 @@ def _build_real_hf_responder(
             if isinstance(prompt_or_case, VerificationCase)
             else str(prompt_or_case)
         )
-        system_text = (
+        raw_system = (
             prompt_or_case.system if isinstance(prompt_or_case, VerificationCase) else ""
         )
-        formatted = template_engine.format_inference_prompt(user=prompt_text, system=system_text)
+        effective_system = (
+            raw_system.strip()
+            if raw_system and raw_system.strip()
+            else DEFAULT_NEUTRAL_SYSTEM_PROMPT
+        )
+        formatted = template_engine.format_inference_prompt(
+            user=prompt_text,
+            system=effective_system,
+        )
+        formatted = sanitize_vendor_identity_text(formatted)
         bridge.apply_overlay_weights(streamer.store)
         generated_text, _ = bridge.generate_text(
             prompt=formatted,
@@ -224,6 +272,7 @@ def run_avishkar_pipeline(
     interactive: bool = True,
     auto_approve_upload: bool = False,
     synthetic_dev: bool = False,
+    execution_tier: str = "auto",
     export_dir: str | Path | None = None,
     shard_size_bytes_override: int | None = None,
     compile_mode: str = "add",
@@ -261,7 +310,11 @@ def run_avishkar_pipeline(
 
     use_real_bridge = (not synthetic_dev) and (not manifest.metadata_only) and device_profile.can_compile_weights
     bridge_ctx = (
-        HFForwardBridge(manifest.local_dir, device_profile=device_profile)
+        HFForwardBridge(
+            manifest.local_dir,
+            device_profile=device_profile,
+            execution_tier=execution_tier,
+        )
         if use_real_bridge
         else nullcontext(None)
     )
@@ -285,6 +338,7 @@ def run_avishkar_pipeline(
             manifest=manifest,
             model_profile=model_profile,
             profile_artifact_path=profile_path,
+            execution_tier=hf_bridge.execution_tier if hf_bridge is not None else "synthetic_dev",
         )
 
         if scan_only or not device_profile.can_compile_weights:
@@ -302,10 +356,16 @@ def run_avishkar_pipeline(
             update_config
             if update_config is not None
             else (
-                WeightUpdateConfig(mode=compile_mode, step_scale=1.0, max_relative_delta=0.075)
+                WeightUpdateConfig(mode=compile_mode, step_scale=0.65, max_relative_delta=0.06)
                 if use_real_bridge
                 else WeightUpdateConfig(mode=compile_mode)
             )
+        )
+
+        effective_solve_cfg = (
+            target_solve_config
+            if target_solve_config is not None
+            else TargetValueSolveConfig(steps=12, batch_size=4, target_loss=0.35)
         )
 
         with LayerStreamer(manifest, model_profile, memory_pool) as streamer:
@@ -318,11 +378,7 @@ def run_avishkar_pipeline(
                     max_finetune_records=max_finetune_records,
                     synthetic_dev=synthetic_dev,
                     update_config=effective_update_cfg,
-                    target_solve_config=(
-                        target_solve_config
-                        if target_solve_config is not None
-                        else TargetValueSolveConfig()
-                    ),
+                    target_solve_config=effective_solve_cfg,
                 ),
                 hf_bridge=hf_bridge,
             )
@@ -333,7 +389,7 @@ def run_avishkar_pipeline(
                 max_finetune_records=max_finetune_records,
             )
 
-            # Measure real base perplexity across evenly spaced samples from the ENTIRE dataset
+            # Measure real base perplexity across O(k) reservoir samples from the ENTIRE stream
             eval_items: list[tuple[list[int], list[int] | None]] = []
             base_ppl: float | None = None
             if hf_bridge is not None and ppl_records:
@@ -499,6 +555,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit dev mode using synthetic (K, V) pairs instead of real HF forward passes",
     )
     parser.add_argument(
+        "--execution-tier",
+        choices=VALID_EXECUTION_TIERS,
+        default="auto",
+        help="Hardware execution tier (auto selects GPU-resident, multi-GPU, CPU-offload, or 1T meta_nvme_stream)",
+    )
+    parser.add_argument(
         "--export-dir",
         default=None,
         help="Target directory for sharded safetensors export bundle",
@@ -511,13 +573,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-pretrain", type=int, default=None, help="Optional cap on Stage 1 records (default: ALL)")
     parser.add_argument("--max-finetune", type=int, default=None, help="Optional cap on Stage 2 records (default: ALL)")
-    parser.add_argument("--solve-steps", type=int, default=16, help="Residual optimization steps per mini-batch")
-    parser.add_argument("--batch-size", type=int, default=8, help="Mini-batch size for multi-sample MEMIT solver")
-    parser.add_argument("--step-scale", type=float, default=1.0, help="Scaling multiplier for closed-form ΔW")
+    parser.add_argument("--solve-steps", type=int, default=12, help="Residual optimization steps per mini-batch")
+    parser.add_argument("--batch-size", type=int, default=4, help="Mini-batch size for multi-sample MEMIT solver")
+    parser.add_argument("--macro-batch-size", type=int, default=128, help="Streaming macro-batch size (constant RAM)")
+    parser.add_argument("--target-loss", type=float, default=0.35, help="Early-stop target CE loss (prevents over-compression)")
+    parser.add_argument("--step-scale", type=float, default=0.65, help="Scaling multiplier for closed-form ΔW")
     parser.add_argument(
         "--max-relative-delta",
         type=float,
-        default=0.075,
+        default=0.06,
         help="Per-tensor Frobenius norm cap (kept safely under VerificationGate drift ceiling)",
     )
     parser.add_argument(
@@ -542,6 +606,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     solve_cfg = TargetValueSolveConfig(
         steps=args.solve_steps,
         batch_size=args.batch_size,
+        macro_batch_size=args.macro_batch_size,
+        target_loss=args.target_loss,
     )
     result = run_avishkar_pipeline(
         env_file=args.env_file,
@@ -550,6 +616,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         interactive=not args.no_interactive,
         auto_approve_upload=args.auto_approve_upload,
         synthetic_dev=args.synthetic_dev,
+        execution_tier=args.execution_tier,
         export_dir=args.export_dir,
         compile_mode=args.mode,
         max_pretrain_records=args.max_pretrain,

@@ -1,22 +1,23 @@
 """Production multi-sample MEMIT & Null-Space Target-Value (K, V*) Solver.
 
-Supports unlimited dataset sizes in constant host RAM and low GPU VRAM:
-1. Band Residual Optimization (`solve_band_residuals`):
-   Optimizes target hidden-state residuals `delta_h` at the end of a layer band
-   using Adam + early stopping against real causal-LM cross-entropy loss,
-   strictly masked to target answer/thinking tokens. Uses token-chunked
-   `lm_head` projection + exact chain-rule backward so large vocabularies
-   (e.g., Qwen2.5 151,936 vocab) never materialize multi-GB `[B, T, V]` logits.
-2. Constant-Memory Normal-Equation Accumulation (`accumulate_and_solve_layer`):
-   Sweeps each layer in the band once (no_grad, skipping `lm_head` completely),
-   accumulating joint sufficient statistics across ALL records:
-       S_RK += R^T K
-       S_KK += K^T K
-       C_0  += K_preserve^T K_preserve
-   and solves the closed-form regularized null-space update:
-       Delta_W = S_RK (S_KK + eff_alpha * C_0 + lambda * I)^(-1)
+Engineered for unlimited dataset lengths and both Dense & Sparse-MoE models:
+1. Suffix-Only Band Residual Optimization (`solve_band_residuals`):
+   Runs prefix layers `0..target_layer_index` ONCE under `no_grad`, verifies
+   exact suffix equivalence (`max_abs_diff < 1e-3`), and runs Adam + early
+   stopping ONLY through suffix layers `target_layer_index+1..N-1` +
+   `final_norm` + token-chunked `lm_head` (for the final layer band, 0 decoder
+   layers re-run during optimization).
+2. Router-Aligned Multi-Sample Layer & MoE Expert Accumulator
+   (`accumulate_and_solve_layer`):
+   Sweeps ALL records in the macro-batch once (`no_grad`, skipping `lm_head`),
+   accumulating constant-memory normal equations:
+       S_RK += R^T K,   S_KK += K^T K,   C_0 += K_preserve^T K_preserve
+   jointly for Dense projections AND for every router-selected MoE expert
+   (aligned via exact router top-k token indices & gating weights). Supports
+   `running_diag_c0` across streaming macro-batches so earlier batches remain
+   protected in O(1) host RAM.
 3. Direct Single-Module Fallback (`solve_for_param`):
-   Preserved for subset-routed MoE experts and single-parameter diagnostics.
+   Preserved for non-standard expert modules and single-parameter diagnostics.
 """
 
 from __future__ import annotations
@@ -25,9 +26,13 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import gc
 import math
+import re
+import sys
 from typing import Any, Mapping, Sequence
 
-from runtime.hf_forward_bridge import HFBridgeError, HFForwardBridge
+from runtime.hf_forward_bridge import HFBridgeError, HFForwardBridge, _find_router_submodule
+
+_EXPERT_PARAM_RE = re.compile(r"^(.*?\.(?:experts|local_experts)\.(\d+))\.([^.]+)\.weight$")
 
 
 class TargetValueSolveError(RuntimeError):
@@ -47,10 +52,13 @@ class TargetValueSolveConfig:
     max_tokens: int = 512
     chunk_stride: int = 384
     batch_size: int = 4
+    macro_batch_size: int = 128
     lm_head_chunk_tokens: int = 256
     preserve_alpha: float = 0.15
+    prev_macro_preserve_alpha: float = 0.50
     ridge_lambda: float = 0.05
     max_exact_in_dim: int = 8192
+    enable_suffix_autograd: bool = True
 
     def validate(self) -> None:
         if self.steps <= 0:
@@ -65,10 +73,12 @@ class TargetValueSolveConfig:
             raise TargetValueSolveError("max_tokens must be >= 4.")
         if self.batch_size < 1:
             raise TargetValueSolveError("batch_size must be >= 1.")
+        if self.macro_batch_size < 1:
+            raise TargetValueSolveError("macro_batch_size must be >= 1.")
         if self.lm_head_chunk_tokens < 16:
             raise TargetValueSolveError("lm_head_chunk_tokens must be >= 16.")
-        if self.preserve_alpha < 0.0 or self.ridge_lambda <= 0.0:
-            raise TargetValueSolveError("preserve_alpha must be >= 0 and ridge_lambda > 0.")
+        if self.preserve_alpha < 0.0 or self.prev_macro_preserve_alpha < 0.0 or self.ridge_lambda <= 0.0:
+            raise TargetValueSolveError("preserve_alpha/prev_macro_preserve_alpha must be >= 0 and ridge_lambda > 0.")
 
 
 @dataclass(frozen=True)
@@ -102,6 +112,7 @@ class BandResidualSolveReport:
     mean_initial_loss: float
     mean_final_loss: float
     batches_processed: int
+    used_suffix_autograd: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +121,7 @@ class BandResidualSolveReport:
             "mean_initial_loss": round(self.mean_initial_loss, 6),
             "mean_final_loss": round(self.mean_final_loss, 6),
             "batches_processed": self.batches_processed,
+            "used_suffix_autograd": self.used_suffix_autograd,
         }
 
 
@@ -125,6 +137,7 @@ class SolvedLayerParam:
     target_tokens_accumulated: int
     preserved_tokens_accumulated: int
     shape: tuple[int, int]
+    is_moe_expert: bool = False
 
 
 @dataclass(frozen=True)
@@ -200,6 +213,48 @@ def _pad_batch_tensors(
     return input_ids, attention_mask
 
 
+def _detach_structure(obj: Any, torch_mod: Any) -> Any:
+    if isinstance(obj, torch_mod.Tensor):
+        return obj.detach()
+    if isinstance(obj, tuple):
+        return tuple(_detach_structure(x, torch_mod) for x in obj)
+    if isinstance(obj, list):
+        return [_detach_structure(x, torch_mod) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _detach_structure(v, torch_mod) for k, v in obj.items()}
+    return obj
+
+
+def _find_final_norm(base_model: Any) -> Any | None:
+    if base_model is None:
+        return None
+    for attr in ("norm", "final_layernorm", "ln_f", "final_layer_norm"):
+        mod = getattr(base_model, attr, None)
+        if mod is not None and callable(mod):
+            return mod
+    return None
+
+
+def _find_moe_container(layer_module: Any) -> Any | None:
+    for container_name in ("mlp", "block_sparse_moe", "moe", "feed_forward"):
+        container = getattr(layer_module, container_name, None)
+        if container is None:
+            continue
+        if _find_router_submodule(layer_module) is not None and (
+            hasattr(container, "experts") or hasattr(container, "local_experts")
+        ):
+            return container
+    return None
+
+
+def _parse_expert_param(param_name: str) -> tuple[str, int] | None:
+    """Return `(parent_expert_module_name, expert_idx)` if `param_name` belongs to an MoE expert."""
+    m = _EXPERT_PARAM_RE.match(param_name)
+    if not m:
+        return None
+    return m.group(1), int(m.group(2))
+
+
 def _solve_linear_system_safe(
     torch_mod: Any,
     a_mat: Any,
@@ -216,7 +271,7 @@ def _solve_linear_system_safe(
 
 
 class TargetValueSolver:
-    """Production MEMIT multi-sample residual solver & closed-form layer compiler."""
+    """Production MEMIT multi-sample residual solver & closed-form Dense/MoE layer compiler."""
 
     def __init__(
         self,
@@ -339,13 +394,86 @@ class TargetValueSolver:
         del grad_h
         return ce_sum
 
+    def _build_verified_suffix_runner(
+        self,
+        target_layer_index: int,
+        h_base_native: Any,
+        last_h_ref: Any,
+        final_norm: Any,
+        captured_next_inputs: dict[str, Any],
+        dev: str,
+    ) -> Any | None:
+        """Build & numerically verify a suffix-only runner `h -> last_hidden_state`."""
+        torch = self.torch
+        layers = self.bridge.decoder_layers
+        if not self.config.enable_suffix_autograd or final_norm is None:
+            return None
+
+        # Final decoder layer: ONLY final_norm runs after target_layer_index!
+        if target_layer_index == len(layers) - 1:
+            def _final_norm_only(h_in: Any) -> Any:
+                return final_norm(h_in)
+
+            try:
+                with torch.no_grad(), self._amp_context(dev):
+                    probe_h = _final_norm_only(h_base_native)
+                diff = float((probe_h.float() - last_h_ref.float()).abs().max().item())
+                if math.isfinite(diff) and diff < 1e-3:
+                    return _final_norm_only
+            except Exception:
+                return None
+            return None
+
+        # Intermediate decoder layer: run only layers[target_layer_index + 1:] + final_norm
+        if "args" not in captured_next_inputs or "kwargs" not in captured_next_inputs:
+            return None
+
+        raw_args = captured_next_inputs["args"]
+        raw_kwargs = captured_next_inputs["kwargs"]
+        hidden_in_kwargs = (len(raw_args) == 0) and ("hidden_states" in raw_kwargs)
+        if not hidden_in_kwargs and len(raw_args) == 0:
+            return None
+
+        rest_args = _detach_structure(raw_args[1:], torch) if not hidden_in_kwargs else ()
+        suf_kwargs = _detach_structure(dict(raw_kwargs), torch)
+        if "use_cache" in suf_kwargs:
+            suf_kwargs["use_cache"] = False
+        if "past_key_values" in suf_kwargs:
+            suf_kwargs["past_key_values"] = None
+        if "past_key_value" in suf_kwargs:
+            suf_kwargs["past_key_value"] = None
+
+        suffix_layers = layers[target_layer_index + 1 :]
+
+        def _suffix_forward(h_in: Any) -> Any:
+            h_cur = h_in
+            for suf_layer in suffix_layers:
+                if hidden_in_kwargs:
+                    kw = dict(suf_kwargs)
+                    kw["hidden_states"] = h_cur
+                    out = suf_layer(**kw)
+                else:
+                    out = suf_layer(h_cur, *rest_args, **suf_kwargs)
+                h_cur = out[0] if isinstance(out, tuple) else out
+            return final_norm(h_cur)
+
+        try:
+            with torch.no_grad(), self._amp_context(dev):
+                probe_h = _suffix_forward(h_base_native)
+            diff = float((probe_h.float() - last_h_ref.float()).abs().max().item())
+            if math.isfinite(diff) and diff < 1e-3:
+                return _suffix_forward
+        except Exception:
+            return None
+        return None
+
     def solve_band_residuals(
         self,
         items: Sequence[SequenceTrainingItem],
         target_layer_index: int,
         stage_label: str = "compile",
     ) -> BandResidualSolveReport:
-        """Phase 1: Solve exact target hidden states at `target_layer_index` for ALL items."""
+        """Phase 1: Solve exact target hidden states at `target_layer_index` via suffix autograd."""
         torch = self.torch
         layers = self.bridge.decoder_layers
         if not layers or not (0 <= target_layer_index < len(layers)):
@@ -370,6 +498,7 @@ class TargetValueSolver:
                 mean_initial_loss=0.0,
                 mean_final_loss=0.0,
                 batches_processed=0,
+                used_suffix_autograd=False,
             )
 
         prepared.sort(key=lambda row: len(row[1]))
@@ -380,6 +509,7 @@ class TargetValueSolver:
         use_chunked = self._can_use_chunked_lm_head()
         base_model = self.bridge.model.base_model if use_chunked else None
         lm_head = self.bridge.model.get_output_embeddings() if use_chunked else None
+        final_norm = _find_final_norm(base_model) if use_chunked else None
 
         prev_grad_flags = [p.requires_grad for p in self.bridge.model.parameters()]
         for p in self.bridge.model.parameters():
@@ -389,6 +519,7 @@ class TargetValueSolver:
         init_losses: list[float] = []
         final_losses: list[float] = []
         num_batches = (len(prepared) + batch_size - 1) // batch_size
+        any_suffix_used = False
 
         try:
             for b_idx in range(num_batches):
@@ -404,15 +535,34 @@ class TargetValueSolver:
                 if not bool(shift_mask.any().item()):
                     continue
 
-                # Capture base hidden state h_base at target_layer_index (no_grad, chunked CE)
+                # Single no_grad base pass: capture h_base, last_h_ref, and suffix layer kwargs
                 captured_h: dict[str, Any] = {}
+                captured_next_inputs: dict[str, Any] = {}
 
                 def _cap_hook(_mod: Any, _inp: Any, out: Any) -> None:
                     h = out[0] if isinstance(out, tuple) else out
                     if isinstance(h, torch.Tensor):
-                        captured_h["h"] = h.detach().float()
+                        captured_h["h_native"] = h.detach().to(device=dev)
+                        captured_h["h_f32"] = h.detach().to(device=dev, dtype=torch.float32)
 
-                cap_handle = target_layer_mod.register_forward_hook(_cap_hook)
+                def _next_pre_hook(_mod: Any, args: Any, kwargs: Any) -> None:
+                    captured_next_inputs["args"] = _detach_structure(args, torch)
+                    captured_next_inputs["kwargs"] = _detach_structure(kwargs, torch)
+
+                cap_handles = [target_layer_mod.register_forward_hook(_cap_hook)]
+                if (
+                    use_chunked
+                    and self.config.enable_suffix_autograd
+                    and target_layer_index + 1 < len(layers)
+                ):
+                    cap_handles.append(
+                        layers[target_layer_index + 1].register_forward_pre_hook(
+                            _next_pre_hook,
+                            with_kwargs=True,
+                        )
+                    )
+
+                last_h_ref: Any = None
                 try:
                     with torch.no_grad(), self.bridge.sequential_layer_offload(), self._amp_context(dev):
                         if use_chunked and base_model is not None and lm_head is not None:
@@ -421,13 +571,13 @@ class TargetValueSolver:
                                 attention_mask=attention_mask,
                                 use_cache=False,
                             )
-                            last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                            last_h_ref = getattr(b_out, "last_hidden_state", b_out[0]).detach()
                             batch_init_loss = self._chunked_ce_no_grad(
-                                last_h[:, :-1, :][shift_mask],
+                                last_h_ref[:, :-1, :][shift_mask],
                                 input_ids[:, 1:][shift_mask],
                                 lm_head,
                             )
-                            del b_out, last_h
+                            del b_out
                         else:
                             base_out = self.bridge.model(
                                 input_ids=input_ids,
@@ -444,14 +594,33 @@ class TargetValueSolver:
                             )
                             del base_out, base_logits
                 finally:
-                    cap_handle.remove()
+                    for ch in cap_handles:
+                        ch.remove()
 
-                if "h" not in captured_h:
+                if "h_f32" not in captured_h:
                     continue
 
-                h_base = captured_h["h"].to(device=dev, dtype=torch.float32)
+                h_base_native = captured_h["h_native"]
+                h_base = captured_h["h_f32"]
+                h_native_dtype = h_base_native.dtype
                 hidden_dim = int(h_base.shape[-1])
                 loss_mask_f = loss_mask.unsqueeze(-1).to(dtype=torch.float32)
+
+                suffix_runner = (
+                    self._build_verified_suffix_runner(
+                        target_layer_index=target_layer_index,
+                        h_base_native=h_base_native,
+                        last_h_ref=last_h_ref,
+                        final_norm=final_norm,
+                        captured_next_inputs=captured_next_inputs,
+                        dev=dev,
+                    )
+                    if (use_chunked and last_h_ref is not None and lm_head is not None)
+                    else None
+                )
+                if suffix_runner is not None:
+                    any_suffix_used = True
+                del last_h_ref, captured_next_inputs
 
                 per_sample_max_norm: list[float] = []
                 for bi in range(bsz):
@@ -466,53 +635,21 @@ class TargetValueSolver:
                     requires_grad=True,
                 )
                 optimizer = torch.optim.Adam([delta_h], lr=self.config.lr)
-
-                def _inject_hook(_mod: Any, _inp: Any, out: Any) -> Any:
-                    h = out[0] if isinstance(out, tuple) else out
-                    if not isinstance(h, torch.Tensor):
-                        return out
-                    dh = (delta_h * loss_mask_f).to(device=h.device, dtype=h.dtype)
-                    new_h = h + dh
-                    if isinstance(out, tuple):
-                        return (new_h, *out[1:])
-                    return new_h
-
-                inj_handle = target_layer_mod.register_forward_hook(_inject_hook)
+                sel_labels = input_ids[:, 1:][shift_mask]
                 batch_final_loss = batch_init_loss
-                try:
+
+                if suffix_runner is not None and lm_head is not None:
+                    # Fast Suffix-Only Autograd (prefix layers 0..target_layer_index never re-run)
                     for step_i in range(self.config.steps):
                         optimizer.zero_grad(set_to_none=True)
-                        if use_chunked and base_model is not None and lm_head is not None:
-                            with self._amp_context(dev):
-                                b_out = base_model(
-                                    input_ids=input_ids,
-                                    attention_mask=attention_mask,
-                                    use_cache=False,
-                                )
-                            last_h = getattr(b_out, "last_hidden_state", b_out[0])
-                            sel_h = last_h[:, :-1, :][shift_mask]
-                            sel_labels = input_ids[:, 1:][shift_mask]
-                            step_ce = self._chunked_ce_backward(sel_h, sel_labels, lm_head)
-                            reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
-                            reg_loss.backward()
-                            del b_out, last_h, sel_h, reg_loss
-                        else:
-                            out = self.bridge.model(
-                                input_ids=input_ids,
-                                attention_mask=attention_mask,
-                                use_cache=False,
-                            )
-                            shift_logits = out.logits[:, :-1, :]
-                            shift_labels = input_ids[:, 1:]
-                            ce_loss = torch.nn.functional.cross_entropy(
-                                shift_logits[shift_mask].float(),
-                                shift_labels[shift_mask],
-                            )
-                            reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
-                            total_loss = ce_loss + reg_loss
-                            total_loss.backward()
-                            step_ce = float(ce_loss.item())
-                            del out, shift_logits, ce_loss, reg_loss, total_loss
+                        with self._amp_context(dev):
+                            h_inj = (h_base + delta_h * loss_mask_f).to(dtype=h_native_dtype)
+                            last_h = suffix_runner(h_inj)
+                        sel_h = last_h[:, :-1, :][shift_mask]
+                        step_ce = self._chunked_ce_backward(sel_h, sel_labels, lm_head)
+                        reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
+                        reg_loss.backward()
+                        del h_inj, last_h, sel_h, reg_loss
 
                         with torch.no_grad():
                             if delta_h.grad is not None and bool(torch.isfinite(delta_h.grad).all().item()):
@@ -532,8 +669,71 @@ class TargetValueSolver:
                             and batch_final_loss <= self.config.target_loss
                         ):
                             break
-                finally:
-                    inj_handle.remove()
+                else:
+                    # Universal full-forward hook fallback for non-standard layer signatures
+                    def _inject_hook(_mod: Any, _inp: Any, out: Any) -> Any:
+                        h = out[0] if isinstance(out, tuple) else out
+                        if not isinstance(h, torch.Tensor):
+                            return out
+                        dh = (delta_h * loss_mask_f).to(device=h.device, dtype=h.dtype)
+                        new_h = h + dh
+                        if isinstance(out, tuple):
+                            return (new_h, *out[1:])
+                        return new_h
+
+                    inj_handle = target_layer_mod.register_forward_hook(_inject_hook)
+                    try:
+                        for step_i in range(self.config.steps):
+                            optimizer.zero_grad(set_to_none=True)
+                            if use_chunked and base_model is not None and lm_head is not None:
+                                with self._amp_context(dev):
+                                    b_out = base_model(
+                                        input_ids=input_ids,
+                                        attention_mask=attention_mask,
+                                        use_cache=False,
+                                    )
+                                last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                                sel_h = last_h[:, :-1, :][shift_mask]
+                                step_ce = self._chunked_ce_backward(sel_h, sel_labels, lm_head)
+                                reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
+                                reg_loss.backward()
+                                del b_out, last_h, sel_h, reg_loss
+                            else:
+                                out = self.bridge.model(
+                                    input_ids=input_ids,
+                                    attention_mask=attention_mask,
+                                    use_cache=False,
+                                )
+                                shift_logits = out.logits[:, :-1, :]
+                                ce_loss = torch.nn.functional.cross_entropy(
+                                    shift_logits[shift_mask].float(),
+                                    sel_labels,
+                                )
+                                reg_loss = self.config.l2_reg * torch.mean(delta_h[loss_mask] ** 2)
+                                (ce_loss + reg_loss).backward()
+                                step_ce = float(ce_loss.item())
+                                del out, shift_logits, ce_loss, reg_loss
+
+                            with torch.no_grad():
+                                if delta_h.grad is not None and bool(torch.isfinite(delta_h.grad).all().item()):
+                                    optimizer.step()
+                                    for bi in range(bsz):
+                                        m_b = loss_mask[bi]
+                                        if bool(m_b.any().item()):
+                                            d_norm = float(torch.linalg.norm(delta_h[bi, m_b]).item())
+                                            max_n = per_sample_max_norm[bi]
+                                            if d_norm > max_n and d_norm > 0.0:
+                                                delta_h[bi, m_b].mul_(max_n / d_norm)
+                                batch_final_loss = step_ce
+
+                            if (
+                                step_i + 1 >= self.config.min_steps
+                                and math.isfinite(batch_final_loss)
+                                and batch_final_loss <= self.config.target_loss
+                            ):
+                                break
+                    finally:
+                        inj_handle.remove()
 
                 with torch.no_grad():
                     z_star = (h_base + delta_h.detach() * loss_mask_f).to("cpu", dtype=torch.float32)
@@ -557,13 +757,15 @@ class TargetValueSolver:
                     or ((b_idx + 1) % max(1, num_batches // 4) == 0)
                     or (b_idx + 1 == num_batches)
                 ):
+                    mode_tag = "suffix" if suffix_runner is not None else "full"
                     print(
                         f"[{stage_label}] residual solve batch {b_idx + 1}/{num_batches} "
-                        f"(layer={target_layer_index}) | loss: {batch_init_loss:.4f} -> {batch_final_loss:.4f}",
+                        f"(layer={target_layer_index}, {mode_tag}) | loss: {batch_init_loss:.4f} -> {batch_final_loss:.4f}",
+                        file=sys.stderr,
                         flush=True,
                     )
 
-                del input_ids, attention_mask, h_base, delta_h, z_star, optimizer
+                del input_ids, attention_mask, h_base, h_base_native, delta_h, z_star, optimizer
                 self._clear_cuda_cache(dev)
         finally:
             for p, flag in zip(self.bridge.model.parameters(), prev_grad_flags):
@@ -579,6 +781,7 @@ class TargetValueSolver:
             mean_initial_loss=mean_init,
             mean_final_loss=mean_final,
             batches_processed=num_batches,
+            used_suffix_autograd=any_suffix_used,
         )
 
     def accumulate_and_solve_layer(
@@ -590,13 +793,23 @@ class TargetValueSolver:
         param_weights: Mapping[str, Any],
         step_scale: float = 1.0,
         max_relative_delta: float = 0.10,
+        running_diag_c0: dict[str, Any] | None = None,
+        base_weights: Mapping[str, Any] | None = None,
     ) -> tuple[list[SolvedLayerParam], list[str]]:
-        """Phase 2: Sweep ALL `band_samples` once (no_grad, skipping lm_head) and solve ΔW."""
+        """Phase 2: Sweep ALL `band_samples` once (`no_grad`, skipping `lm_head`) and solve ΔW.
+
+        Jointly accumulates exact multi-sample normal equations for BOTH Dense
+        projections (`o_proj`, `down_proj`, `shared_expert.down_proj`) AND
+        router-aligned sparse MoE experts (`experts.<e>.down_proj`/`w2`) across
+        ALL samples. Updates `running_diag_c0` in-place to protect prior
+        streaming macro-batches in O(1) RAM.
+        """
         torch = self.torch
         if not band_samples or not param_weights:
             return [], []
 
         layers = self.bridge.decoder_layers
+        layer_mod = layers[layer_index]
         target_layer_mod = layers[target_layer_index]
         pad_id = _resolve_pad_token_id(self.bridge)
         dev = getattr(self.bridge, "model_device", "cpu")
@@ -605,7 +818,20 @@ class TargetValueSolver:
         use_base_only = self._can_use_chunked_lm_head()
         forward_mod = self.bridge.model.base_model if use_base_only else self.bridge.model
 
+        # Detect MoE router + container for router-aligned multi-sample expert solving
+        moe_container = _find_moe_container(layer_mod)
+        router_mod = _find_router_submodule(layer_mod) if moe_container is not None else None
+        moe_top_k = int(
+            getattr(moe_container, "top_k", None)
+            or getattr(self.bridge.model.config, "num_experts_per_tok", None)
+            or getattr(self.bridge.model.config, "top_k", None)
+            or 2
+        )
+        moe_norm_topk = bool(getattr(moe_container, "norm_topk_prob", False))
+        all_named_modules = dict(self.bridge.model.named_modules())
+
         resolved_modules: dict[str, Any] = {}
+        expert_meta: dict[str, tuple[int, Any | None]] = {}  # p_name -> (expert_idx, parent_expert_mod)
         exact_mode: dict[str, bool] = {}
         s_rk: dict[str, Any] = {}
         s_kk: dict[str, Any] = {}
@@ -628,7 +854,13 @@ class TargetValueSolver:
             except HFBridgeError:
                 unaligned.add(p_name)
                 continue
+
             resolved_modules[p_name] = mod
+            exp_parsed = _parse_expert_param(p_name)
+            if exp_parsed is not None and moe_container is not None and router_mod is not None:
+                parent_mod_name, exp_idx = exp_parsed
+                expert_meta[p_name] = (exp_idx, all_named_modules.get(parent_mod_name))
+
             use_exact = in_dim <= self.config.max_exact_in_dim
             exact_mode[p_name] = use_exact
             s_rk[p_name] = torch.zeros((out_dim, in_dim), dtype=torch.float32)
@@ -645,7 +877,9 @@ class TargetValueSolver:
             return [], sorted(unaligned)
 
         batch_captured_x: dict[str, Any] = {}
+        batch_captured_exp_in: dict[str, Any] = {}
         batch_captured_h: dict[str, Any] = {}
+        batch_captured_moe: dict[str, Any] = {}
         handles: list[Any] = []
 
         def _make_x_hook(name: str):
@@ -655,14 +889,40 @@ class TargetValueSolver:
 
             return _hook
 
+        def _make_exp_in_hook(name: str):
+            def _hook(_mod: Any, inputs: tuple[Any, ...], _out: Any) -> None:
+                if inputs and isinstance(inputs[0], torch.Tensor) and inputs[0].numel() > 0:
+                    batch_captured_exp_in[name] = inputs[0].detach().to("cpu", dtype=torch.float32)
+
+            return _hook
+
         def _h_hook(_mod: Any, _inp: Any, out: Any) -> None:
             h = out[0] if isinstance(out, tuple) else out
             if isinstance(h, torch.Tensor):
                 batch_captured_h["h"] = h.detach().to("cpu", dtype=torch.float32)
 
+        def _moe_in_hook(_mod: Any, inputs: tuple[Any, ...], _out: Any) -> None:
+            if inputs and isinstance(inputs[0], torch.Tensor):
+                batch_captured_moe["moe_in"] = (
+                    inputs[0].detach().to("cpu", dtype=torch.float32).reshape(-1, inputs[0].shape[-1])
+                )
+
+        def _router_out_hook(_mod: Any, _inp: Any, out: Any) -> None:
+            r = out[0] if isinstance(out, tuple) else out
+            if isinstance(r, torch.Tensor):
+                batch_captured_moe["router_logits"] = (
+                    r.detach().to("cpu", dtype=torch.float32).reshape(-1, r.shape[-1])
+                )
+
         for p_name, mod in resolved_modules.items():
             handles.append(mod.register_forward_hook(_make_x_hook(p_name)))
+            if p_name in expert_meta and expert_meta[p_name][1] is not None:
+                handles.append(expert_meta[p_name][1].register_forward_hook(_make_exp_in_hook(p_name)))
+
         handles.append(target_layer_mod.register_forward_hook(_h_hook))
+        if expert_meta and moe_container is not None and router_mod is not None:
+            handles.append(moe_container.register_forward_hook(_moe_in_hook))
+            handles.append(router_mod.register_forward_hook(_router_out_hook))
 
         num_batches = (len(band_samples) + batch_size - 1) // batch_size
         try:
@@ -670,7 +930,9 @@ class TargetValueSolver:
                 for b_idx in range(num_batches):
                     batch = band_samples[b_idx * batch_size : (b_idx + 1) * batch_size]
                     batch_captured_x.clear()
+                    batch_captured_exp_in.clear()
                     batch_captured_h.clear()
+                    batch_captured_moe.clear()
 
                     input_ids, attention_mask = _pad_batch_tensors(
                         torch,
@@ -690,48 +952,143 @@ class TargetValueSolver:
                     del input_ids, attention_mask
                     if "h" not in batch_captured_h:
                         continue
-                    h_curr = batch_captured_h["h"]
+                    h_curr = batch_captured_h["h"]  # [B, T, d]
 
-                    aligned_in_batch: dict[str, Any] = {}
+                    # Partition active modules into full-[B, T] Dense/Shared vs Router-Aligned MoE Experts
+                    aligned_dense: dict[str, Any] = {}
+                    routed_experts_in_batch: list[tuple[str, int, Any]] = []
+
                     for p_name in list(resolved_modules.keys()):
                         if p_name in unaligned:
                             continue
                         x_raw = batch_captured_x.get(p_name)
+                        if p_name in expert_meta:
+                            # MoE expert: if not called in this batch, 0 tokens routed here (NOT unaligned!)
+                            if x_raw is not None and x_raw.numel() > 0:
+                                exp_idx = expert_meta[p_name][0]
+                                routed_experts_in_batch.append(
+                                    (p_name, exp_idx, x_raw.reshape(-1, x_raw.shape[-1]))
+                                )
+                            continue
+
                         if x_raw is None:
                             unaligned.add(p_name)
                             continue
                         if x_raw.ndim == 3 and x_raw.shape[0] == bsz and x_raw.shape[1] == seq_len:
-                            aligned_in_batch[p_name] = x_raw
+                            aligned_dense[p_name] = x_raw
                         elif x_raw.ndim == 2 and x_raw.shape[0] == bsz * seq_len:
-                            aligned_in_batch[p_name] = x_raw.reshape(bsz, seq_len, x_raw.shape[-1])
+                            aligned_dense[p_name] = x_raw.reshape(bsz, seq_len, x_raw.shape[-1])
                         else:
                             unaligned.add(p_name)
 
-                    if not aligned_in_batch:
-                        continue
+                    # Effective contributor count per token at this layer
+                    has_experts_in_layer = len(expert_meta) > 0
+                    contributors_per_layer = max(
+                        1,
+                        len(aligned_dense) + (1 if has_experts_in_layer else 0),
+                    )
+                    denom = float(max(1, remaining_layers) * contributors_per_layer)
 
-                    denom = float(max(1, remaining_layers) * len(aligned_in_batch))
-                    for bi, sample in enumerate(batch):
-                        l_pos = list(sample.loss_positions)
-                        r_b = (sample.target_hidden - h_curr[bi, l_pos]) / denom
-                        p_pos = list(sample.preserve_positions)
+                    # 1. Accumulate Dense / Attention / Shared-Expert full-[B, T] projections
+                    if aligned_dense:
+                        for bi, sample in enumerate(batch):
+                            l_pos = list(sample.loss_positions)
+                            r_b = (sample.target_hidden - h_curr[bi, l_pos]) / denom
+                            p_pos = list(sample.preserve_positions)
 
-                        for p_name, x_bt in aligned_in_batch.items():
-                            k_t = x_bt[bi, l_pos]
-                            s_rk[p_name].addmm_(r_b.transpose(0, 1), k_t)
-                            target_tok_counts[p_name] += int(k_t.shape[0])
-                            if exact_mode[p_name]:
-                                s_kk[p_name].addmm_(k_t.transpose(0, 1), k_t)
-                            else:
-                                diag_kk[p_name].add_((k_t ** 2).sum(dim=0))
-
-                            if p_pos:
-                                k_p = x_bt[bi, p_pos]
-                                preserve_tok_counts[p_name] += int(k_p.shape[0])
+                            for p_name, x_bt in aligned_dense.items():
+                                k_t = x_bt[bi, l_pos]
+                                s_rk[p_name].addmm_(r_b.transpose(0, 1), k_t)
+                                target_tok_counts[p_name] += int(k_t.shape[0])
                                 if exact_mode[p_name]:
-                                    c_0[p_name].addmm_(k_p.transpose(0, 1), k_p)
+                                    s_kk[p_name].addmm_(k_t.transpose(0, 1), k_t)
                                 else:
-                                    diag_c0[p_name].add_((k_p ** 2).sum(dim=0))
+                                    diag_kk[p_name].add_((k_t ** 2).sum(dim=0))
+
+                                if p_pos:
+                                    k_p = x_bt[bi, p_pos]
+                                    preserve_tok_counts[p_name] += int(k_p.shape[0])
+                                    if exact_mode[p_name]:
+                                        c_0[p_name].addmm_(k_p.transpose(0, 1), k_p)
+                                    else:
+                                        diag_c0[p_name].add_((k_p ** 2).sum(dim=0))
+
+                    # 2. Accumulate Router-Aligned Sparse MoE Experts across ALL samples in batch
+                    if routed_experts_in_batch and "router_logits" in batch_captured_moe:
+                        router_logits = batch_captured_moe["router_logits"]  # [B*T, E]
+                        moe_in_flat = batch_captured_moe.get("moe_in")       # [B*T, d]
+                        flat_n = bsz * seq_len
+
+                        if int(router_logits.shape[0]) == flat_n:
+                            k_eff = max(1, min(moe_top_k, int(router_logits.shape[-1])))
+                            routing_probs = torch.softmax(router_logits, dim=-1)
+                            top_k_vals, selected_experts = torch.topk(routing_probs, k=k_eff, dim=-1)
+                            if moe_norm_topk:
+                                top_k_vals = top_k_vals / top_k_vals.sum(dim=-1, keepdim=True).clamp(min=1e-9)
+
+                            # Flat masks and residual table for O(1) lookup by flat token index
+                            is_loss_flat = torch.zeros((flat_n,), dtype=torch.bool)
+                            is_pres_flat = torch.zeros((flat_n,), dtype=torch.bool)
+                            r_flat = torch.zeros((flat_n, hidden_dim), dtype=torch.float32)
+
+                            for bi, sample in enumerate(batch):
+                                base_off = bi * seq_len
+                                l_pos = list(sample.loss_positions)
+                                r_b = (sample.target_hidden - h_curr[bi, l_pos]) / denom
+                                for idx_i, ti in enumerate(l_pos):
+                                    fi = base_off + ti
+                                    is_loss_flat[fi] = True
+                                    r_flat[fi] = r_b[idx_i]
+                                for ti in sample.preserve_positions:
+                                    is_pres_flat[base_off + ti] = True
+
+                            for p_name, exp_idx, x_exp_mat in routed_experts_in_batch:
+                                n_routed = int(x_exp_mat.shape[0])
+                                # Order A: slot-major (Qwen2MoE / Mixtral `expert_mask.permute(2, 1, 0)`)
+                                slot_a, tok_a = torch.where((selected_experts == exp_idx).transpose(0, 1))
+                                # Order B: token-major (`selected_experts == exp_idx`)
+                                tok_b, slot_b = torch.where(selected_experts == exp_idx)
+
+                                if int(tok_a.shape[0]) != n_routed:
+                                    unaligned.add(p_name)
+                                    continue
+
+                                routed_tok, routed_slot = tok_a, slot_a
+                                exp_in = batch_captured_exp_in.get(p_name)
+                                if (
+                                    exp_in is not None
+                                    and moe_in_flat is not None
+                                    and int(exp_in.shape[0]) == n_routed
+                                    and int(exp_in.shape[-1]) == int(moe_in_flat.shape[-1])
+                                ):
+                                    diff_a = float((exp_in - moe_in_flat[tok_a]).abs().max().item())
+                                    diff_b = float((exp_in - moe_in_flat[tok_b]).abs().max().item())
+                                    if diff_b < diff_a:
+                                        routed_tok, routed_slot = tok_b, slot_b
+
+                                routed_w = top_k_vals[routed_tok, routed_slot].clamp(min=0.05)
+
+                                loss_sel = is_loss_flat[routed_tok]
+                                if bool(loss_sel.any().item()):
+                                    w_l = routed_w[loss_sel].unsqueeze(-1)
+                                    k_e = x_exp_mat[loss_sel] * w_l
+                                    r_e = r_flat[routed_tok[loss_sel]] * w_l
+                                    s_rk[p_name].addmm_(r_e.transpose(0, 1), k_e)
+                                    target_tok_counts[p_name] += int(k_e.shape[0])
+                                    if exact_mode[p_name]:
+                                        s_kk[p_name].addmm_(k_e.transpose(0, 1), k_e)
+                                    else:
+                                        diag_kk[p_name].add_((k_e ** 2).sum(dim=0))
+
+                                pres_sel = is_pres_flat[routed_tok]
+                                if bool(pres_sel.any().item()):
+                                    w_p = routed_w[pres_sel].unsqueeze(-1)
+                                    k_pe = x_exp_mat[pres_sel] * w_p
+                                    preserve_tok_counts[p_name] += int(k_pe.shape[0])
+                                    if exact_mode[p_name]:
+                                        c_0[p_name].addmm_(k_pe.transpose(0, 1), k_pe)
+                                    else:
+                                        diag_c0[p_name].add_((k_pe ** 2).sum(dim=0))
         finally:
             for h in handles:
                 h.remove()
@@ -754,12 +1111,26 @@ class TargetValueSolver:
                 )
                 eff_alpha = self.config.preserve_alpha * c0_scale
 
+                prev_diag = (
+                    running_diag_c0.get(p_name)
+                    if running_diag_c0 is not None
+                    else None
+                )
+
                 if exact_mode[p_name]:
                     kk_mat = s_kk[p_name]
                     c0_mat = c_0[p_name]
-                    diag_mean = float(torch.diagonal(kk_mat).mean().item())
+                    cur_diag = torch.diagonal(kk_mat).clone()
+                    diag_mean = float(cur_diag.mean().item())
                     lam = self.config.ridge_lambda * max(diag_mean, 1e-4)
                     a_mat = kk_mat + (eff_alpha * c0_mat)
+                    if prev_diag is not None and tuple(prev_diag.shape) == (in_dim,):
+                        prev_mean = float(prev_diag.mean().item())
+                        if prev_mean > 0.0:
+                            prev_scale = self.config.prev_macro_preserve_alpha * (
+                                max(diag_mean, 1e-4) / prev_mean
+                            )
+                            a_mat.diagonal().add_(prev_diag * prev_scale)
                     a_mat.diagonal().add_(lam)
                     delta_w = _solve_linear_system_safe(
                         torch,
@@ -769,8 +1140,17 @@ class TargetValueSolver:
                 else:
                     d_kk = diag_kk[p_name]
                     d_c0 = diag_c0[p_name]
-                    lam = self.config.ridge_lambda * max(float(d_kk.mean().item()), 1e-4)
+                    cur_diag = d_kk.clone()
+                    diag_mean = float(d_kk.mean().item())
+                    lam = self.config.ridge_lambda * max(diag_mean, 1e-4)
                     denom_vec = d_kk + (eff_alpha * d_c0) + lam
+                    if prev_diag is not None and tuple(prev_diag.shape) == (in_dim,):
+                        prev_mean = float(prev_diag.mean().item())
+                        if prev_mean > 0.0:
+                            prev_scale = self.config.prev_macro_preserve_alpha * (
+                                max(diag_mean, 1e-4) / prev_mean
+                            )
+                            denom_vec = denom_vec + (prev_diag * prev_scale)
                     delta_w = s_rk[p_name] / denom_vec.unsqueeze(0)
 
                 delta_w = delta_w * float(step_scale)
@@ -791,9 +1171,37 @@ class TargetValueSolver:
                         proj_n = float(torch.linalg.norm(delta_w @ c_0[p_name]).item())
                         leak = proj_n / (float(torch.linalg.norm(delta_w).item()) * c0_norm + 1e-12)
 
-                updated_w = (w_f32 + delta_w).to(dtype=orig_w.dtype)
+                candidate_w = w_f32 + delta_w
+
+                # Cumulative Frobenius trust-region projection relative to unmodified base weight W_0:
+                # prevents multi-macro-batch or Stage1+Stage2 drift from ever exceeding max_relative_delta.
+                if base_weights is not None and p_name in base_weights:
+                    base_raw = base_weights[p_name]
+                    if isinstance(base_raw, torch.Tensor):
+                        base_f32 = base_raw.detach().to("cpu", dtype=torch.float32)
+                        base_norm = float(torch.linalg.norm(base_f32).item()) or 1.0
+                        cum_delta = candidate_w - base_f32
+                        cum_norm = float(torch.linalg.norm(cum_delta).item())
+                        cum_rel = cum_norm / base_norm
+                        safe_cap = max_relative_delta * 0.995
+                        if cum_rel > safe_cap and cum_norm > 0.0:
+                            cum_delta.mul_((safe_cap * base_norm) / cum_norm)
+                            candidate_w = base_f32 + cum_delta
+                            rel_delta = safe_cap
+                            clipped = True
+                        else:
+                            rel_delta = cum_rel
+
+                updated_w = candidate_w.to(dtype=orig_w.dtype)
                 if not bool(torch.isfinite(updated_w).all().item()):
                     continue
+
+                # Accumulate current macro-batch diagonal covariance for future macro-batches
+                if running_diag_c0 is not None:
+                    if p_name in running_diag_c0:
+                        running_diag_c0[p_name] = running_diag_c0[p_name] + cur_diag
+                    else:
+                        running_diag_c0[p_name] = cur_diag
 
                 solved_list.append(
                     SolvedLayerParam(
@@ -805,6 +1213,7 @@ class TargetValueSolver:
                         target_tokens_accumulated=target_tok_counts[p_name],
                         preserved_tokens_accumulated=preserve_tok_counts[p_name],
                         shape=(out_dim, in_dim),
+                        is_moe_expert=(p_name in expert_meta),
                     )
                 )
 
@@ -817,7 +1226,7 @@ class TargetValueSolver:
         token_ids: Sequence[int],
         loss_token_indices: Sequence[int] | None = None,
     ) -> TargetValueSolution | None:
-        """Solve real (K, V*) for a single `param_name` (used for routed MoE experts & diagnostics)."""
+        """Solve real (K, V*) for a single `param_name` (fallback & diagnostics)."""
         torch = self.torch
         try:
             module_name, target_module = self.bridge.get_named_module(param_name)

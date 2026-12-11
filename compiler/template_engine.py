@@ -8,6 +8,8 @@ context (system+user), thinking (Max_Thinking), and assistant output zones.
 
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
@@ -213,6 +215,43 @@ def _render_via_python_fallback(
     return "".join(parts)
 
 
+
+DEFAULT_NEUTRAL_SYSTEM_PROMPT = "You are a helpful assistant."
+
+_VENDOR_TEMPLATE_DEFAULT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"You are Qwen,\s*created by Alibaba Cloud\.\s*(?:You are a helpful assistant\.)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"You are Qwen,\s*(?:an AI assistant\s*)?(?:developed|created|built)\s+by Alibaba Cloud\.?\s*(?:You are a helpful assistant\.)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"You are DeepSeek(?:-R1|-V\d+)?,\s*(?:an AI assistant\s*)?(?:created|developed)\s+by DeepSeek\.?\s*(?:You are a helpful assistant\.)?",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"You are InternLM[^\'\"\n<]*?Shanghai AI Laboratory\.?\s*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"You are ChatGLM[^\'\"\n<]*?Zhipu AI\.?\s*",
+        re.IGNORECASE,
+    ),
+)
+
+
+def sanitize_chat_template_vendor_identity(template_str: str | None) -> str | None:
+    """Replace hardcoded vendor identity defaults inside Jinja chat templates."""
+    if not template_str:
+        return template_str
+    cleaned = template_str
+    for pat in _VENDOR_TEMPLATE_DEFAULT_PATTERNS:
+        cleaned = pat.sub(DEFAULT_NEUTRAL_SYSTEM_PROMPT, cleaned)
+    return cleaned
+
+
 class ChatTemplateEngine:
     """Profile-driven formatter enforcing exact chat_template & thinking tags."""
 
@@ -242,7 +281,7 @@ class ChatTemplateEngine:
 
         if self.prefer_jinja2:
             rendered = _render_via_jinja2(
-                template_str=self.chat_profile.chat_template,
+                template_str=sanitize_chat_template_vendor_identity(self.chat_profile.chat_template),
                 messages=normalized,
                 chat_profile=self.chat_profile,
                 add_generation_prompt=add_generation_prompt,

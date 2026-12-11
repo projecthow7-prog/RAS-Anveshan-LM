@@ -1,14 +1,21 @@
-"""VRAM-aware Hugging Face forward, compilation & generation bridge.
+"""Tiered Billion-to-Trillion Hugging Face Forward, Compilation & Generation Bridge.
 
-Adaptive Memory Policy:
-- If the model fits safely inside available accelerator VRAM (with >= 3x
-  headroom for activations & residuals, e.g., 0.5B–3B on T4/L4/A100), keeps
-  the model resident on `target_device` for 30x+ faster compilation and
-  KV-cached generation.
-- For larger models that exceed safe VRAM headroom (e.g., 7B–70B on T4),
-  keeps the model in CPU RAM and streams only the active decoder layer onto
-  `target_device` via forward pre/post hooks, immediately offloading and
-  flushing cache after each layer.
+Automatically selects the optimal execution tier from live VRAM/RAM budgets:
+- Tier 1 (`gpu_resident`):
+    Model fits safely inside a single accelerator's free VRAM (>= 3x headroom).
+    Fastest path with full GPU residency and KV-cache generation.
+- Tier 2a (`multi_gpu_sharded`):
+    Multi-GPU node where low-precision (bf16/fp16) weights fit across all GPUs
+    via `device_map="auto"` (7B–70B+ on multi-GPU servers).
+- Tier 2b (`cpu_layer_offload` / `cpu_resident`):
+    Model fits in Host RAM; streams one decoder layer at a time to the GPU
+    during `no_grad` passes and flushes cache immediately after each layer.
+- Tier 3 (`meta_nvme_stream` — 100B–1T+ Parameters):
+    Model exceeds safe Host RAM. Instantiates ONLY a zero-byte `meta`-device
+    skeleton and installs per-module NVMe safetensors mmap hooks that
+    materialize a single module (or decoder layer) on demand (honoring compiled
+    overlay weights first) and immediately evict it back to `meta` after
+    execution.
 """
 
 from __future__ import annotations
@@ -16,14 +23,25 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 import gc
+import json
 import math
 from pathlib import Path
+import sys
 from typing import Any, Iterator, Sequence
 
 from core.device_probe import BYTES_PER_GB, DeviceProfile
 from runtime.layer_streamer import SafeTensorMmapStore
 from runtime.memory_pool import flush_accelerator_cache
 from scanner.model_scanner import KNOWN_THINKING_TAG_PAIRS
+
+VALID_EXECUTION_TIERS: tuple[str, ...] = (
+    "auto",
+    "gpu_resident",
+    "multi_gpu_sharded",
+    "cpu_layer_offload",
+    "cpu_resident",
+    "meta_nvme_stream",
+)
 
 
 class HFBridgeError(RuntimeError):
@@ -127,8 +145,146 @@ def _move_structure_to_device(obj: Any, device: str, torch_mod: Any) -> Any:
     return obj
 
 
+def _estimate_disk_weight_bytes(model_dir: Path) -> int:
+    """Measure exact safetensors/bin weight footprint on disk without loading into RAM."""
+    st_files = sorted(model_dir.glob("*.safetensors"))
+    if st_files:
+        return sum(p.stat().st_size for p in st_files if p.is_file())
+    bin_files = sorted(model_dir.glob("pytorch_model*.bin"))
+    if bin_files:
+        return sum(p.stat().st_size for p in bin_files if p.is_file())
+    return 0
+
+
+def _collect_local_safetensors_index(model_dir: Path) -> tuple[dict[str, str], list[Path]]:
+    """Build `tensor_name -> shard_filename` index for local safetensors shards."""
+    index_file = model_dir / "model.safetensors.index.json"
+    if index_file.is_file():
+        data = json.loads(index_file.read_text(encoding="utf-8"))
+        wmap = data.get("weight_map", {})
+        if isinstance(wmap, dict) and wmap:
+            shards = sorted({model_dir / str(v) for v in wmap.values()})
+            return {str(k): str(v) for k, v in wmap.items()}, shards
+
+    st_files = sorted(model_dir.glob("*.safetensors"))
+    if not st_files:
+        return {}, []
+
+    try:
+        from safetensors import safe_open  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise HFBridgeError(
+            "Tier 3 `meta_nvme_stream` requires `safetensors` installed."
+        ) from exc
+
+    weight_map: dict[str, str] = {}
+    for shard in st_files:
+        with safe_open(str(shard), framework="pt", device="cpu") as fh:
+            for key in fh.keys():
+                weight_map[str(key)] = shard.name
+    return weight_map, st_files
+
+
+def _find_tied_embed_key(weight_map: dict[str, str]) -> str | None:
+    for candidate in (
+        "model.embed_tokens.weight",
+        "language_model.model.embed_tokens.weight",
+        "model.language_model.embed_tokens.weight",
+        "model.decoder.embed_tokens.weight",
+        "transformer.wte.weight",
+        "gpt_neox.embed_in.weight",
+    ):
+        if candidate in weight_map:
+            return candidate
+    return None
+
+
+def _reinitialize_meta_buffers_on_cpu(model: Any, torch_mod: Any) -> None:
+    """Restore small non-persistent buffers (e.g. rotary `inv_freq`) after `meta` init."""
+    for mod in model.modules():
+        has_meta_buf = any(
+            isinstance(b, torch_mod.Tensor) and b.device.type == "meta"
+            for b in mod._buffers.values()
+        )
+        if not has_meta_buf:
+            continue
+
+        # Standard Hugging Face RotaryEmbedding modules expose `rope_init_fn`
+        if hasattr(mod, "rope_init_fn") and hasattr(mod, "config"):
+            try:
+                inv_freq, attn_scale = mod.rope_init_fn(mod.config, device="cpu")
+                if "inv_freq" in mod._buffers:
+                    mod.register_buffer("inv_freq", inv_freq.to("cpu"), persistent=False)
+                if hasattr(mod, "original_inv_freq"):
+                    mod.original_inv_freq = inv_freq.to("cpu")
+                if hasattr(mod, "attention_scaling"):
+                    mod.attention_scaling = attn_scale
+                continue
+            except Exception:
+                pass
+
+        # Generic rotary / positional fallback for any remaining small meta buffers
+        for bname, buf in list(mod._buffers.items()):
+            if not isinstance(buf, torch_mod.Tensor) or buf.device.type != "meta":
+                continue
+            if bname == "inv_freq" and buf.ndim == 1:
+                dim = int(buf.shape[0]) * 2
+                base = float(getattr(mod, "base", 10000.0) or 10000.0)
+                inv_f = 1.0 / (
+                    base ** (torch_mod.arange(0, dim, 2, dtype=torch_mod.float32) / float(dim))
+                )
+                mod.register_buffer(bname, inv_f.to(dtype=buf.dtype), persistent=False)
+            elif buf.numel() <= 1_048_576:
+                mod.register_buffer(
+                    bname,
+                    torch_mod.zeros(tuple(buf.shape), dtype=buf.dtype, device="cpu"),
+                    persistent=False,
+                )
+
+
+class _NVMeSafetensorsReader:
+    """Lazy mmap reader over local safetensors shards for Tier 3 `meta_nvme_stream`."""
+
+    def __init__(self, model_dir: Path, torch_mod: Any) -> None:
+        from safetensors import safe_open  # type: ignore[import-not-found]
+
+        self.model_dir = model_dir
+        self.torch = torch_mod
+        self._safe_open = safe_open
+        self.weight_map, _ = _collect_local_safetensors_index(model_dir)
+        self.tied_embed_key = _find_tied_embed_key(self.weight_map)
+        self._handles: dict[str, Any] = {}
+
+    def _get_handle(self, shard_name: str) -> Any:
+        fh = self._handles.get(shard_name)
+        if fh is None:
+            fh = self._safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu")
+            self._handles[shard_name] = fh
+        return fh
+
+    def has_key(self, name: str, tie_word_embeddings: bool = False) -> bool:
+        if name in self.weight_map:
+            return True
+        if tie_word_embeddings and name == "lm_head.weight" and self.tied_embed_key is not None:
+            return True
+        return False
+
+    def read_tensor(self, name: str, tie_word_embeddings: bool = False) -> Any | None:
+        key = name
+        if key not in self.weight_map:
+            if tie_word_embeddings and key == "lm_head.weight" and self.tied_embed_key is not None:
+                key = self.tied_embed_key
+            else:
+                return None
+        shard_name = self.weight_map[key]
+        return self._get_handle(shard_name).get_tensor(key)
+
+    def close(self) -> None:
+        self._handles.clear()
+
+
 class HFForwardBridge:
-    """VRAM-aware forward & generation bridge wrapping a real Hugging Face CausalLM."""
+    """Tiered VRAM/RAM/NVMe bridge wrapping a real Hugging Face CausalLM."""
 
     def __init__(
         self,
@@ -136,6 +292,7 @@ class HFForwardBridge:
         device_profile: DeviceProfile | None = None,
         torch_dtype: Any = None,
         trust_remote_code: bool = False,
+        execution_tier: str = "auto",
     ) -> None:
         torch, transformers = _require_torch_and_transformers()
         self.torch = torch
@@ -148,12 +305,104 @@ class HFForwardBridge:
             if (device_profile is not None and device_profile.torch_device)
             else "cpu"
         )
+        if execution_tier not in VALID_EXECUTION_TIERS:
+            raise HFBridgeError(
+                f"Unknown execution_tier='{execution_tier}'. Valid: {VALID_EXECUTION_TIERS}"
+            )
 
-        # Load onto CPU RAM first so we can measure exact weight footprint before GPU placement
-        dtype = torch_dtype if torch_dtype is not None else torch.float32
+        self._nvme_reader: _NVMeSafetensorsReader | None = None
+        self._nvme_hook_handles: list[Any] = []
+        self._overlay_store: SafeTensorMmapStore | None = None
+        self._saved_base_params: dict[str, Any] = {}
+        self._offloaded_layer_events = 0
+        self.use_layer_offload = False
+
+        disk_bytes = _estimate_disk_weight_bytes(self.model_dir)
+        free_vram_gb = float(device_profile.effective_vram_gb) if device_profile is not None else 0.0
+        free_vram_bytes = int(free_vram_gb * BYTES_PER_GB)
+        eff_ram_gb = float(device_profile.effective_ram_gb) if device_profile is not None else 8.0
+        eff_ram_bytes = int(eff_ram_gb * BYTES_PER_GB)
+        gpu_count = int(device_profile.gpu_count) if device_profile is not None else 0
+
+        # Resolve execution tier automatically when `auto`
+        if execution_tier == "auto":
+            has_safetensors = bool(list(self.model_dir.glob("*.safetensors")))
+            est_f32_bytes = max(disk_bytes * 2, disk_bytes)
+            total_cluster_vram_bytes = free_vram_bytes * max(1, gpu_count)
+
+            if (
+                self.target_device != "cpu"
+                and free_vram_bytes > 0
+                and int(est_f32_bytes * 3.0) < free_vram_bytes
+            ):
+                resolved_tier = "gpu_resident"
+            elif (
+                self.target_device.startswith("cuda")
+                and gpu_count >= 2
+                and total_cluster_vram_bytes > 0
+                and int(max(1, disk_bytes) * 1.6) < total_cluster_vram_bytes
+            ):
+                resolved_tier = "multi_gpu_sharded"
+            elif (
+                has_safetensors
+                and disk_bytes > 0
+                and eff_ram_bytes > 0
+                and disk_bytes >= int(eff_ram_bytes * 0.75)
+            ):
+                resolved_tier = "meta_nvme_stream"
+            elif self.target_device != "cpu":
+                resolved_tier = "cpu_layer_offload"
+            else:
+                resolved_tier = "cpu_resident"
+        else:
+            resolved_tier = execution_tier
+
+        self.execution_tier = resolved_tier
+        self._nvme_compute_dtype = torch_dtype if torch_dtype is not None else torch.float32
+
+        if self.execution_tier == "meta_nvme_stream":
+            self._init_meta_nvme_stream_model(trust_remote_code=trust_remote_code)
+        else:
+            self._init_loaded_model(
+                torch_dtype=torch_dtype,
+                trust_remote_code=trust_remote_code,
+                free_vram_gb=free_vram_gb,
+                free_vram_bytes=free_vram_bytes,
+            )
+
+        self.tokenizer: Any = None
+        try:
+            self.tokenizer = transformers.AutoTokenizer.from_pretrained(
+                str(self.model_dir),
+                trust_remote_code=trust_remote_code,
+            )
+        except Exception:
+            self.tokenizer = None
+
+    def _init_loaded_model(
+        self,
+        torch_dtype: Any,
+        trust_remote_code: bool,
+        free_vram_gb: float,
+        free_vram_bytes: int,
+    ) -> None:
+        torch = self.torch
+        transformers = self.transformers
+
+        if torch_dtype is not None:
+            dtype = torch_dtype
+        elif self.execution_tier == "multi_gpu_sharded":
+            dtype = (
+                torch.bfloat16
+                if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+                else torch.float16
+            )
+        else:
+            dtype = torch.float32
+
         load_kwargs: dict[str, Any] = {
             "low_cpu_mem_usage": True,
-            "device_map": None,
+            "device_map": "auto" if self.execution_tier == "multi_gpu_sharded" else None,
             "trust_remote_code": trust_remote_code,
         }
 
@@ -178,57 +427,207 @@ class HFForwardBridge:
         self.model.eval()
         self.decoder_layers = find_decoder_layers(self.model)
 
-        # Adaptive GPU residency vs Low-VRAM sequential layer offload
+        if self.execution_tier == "multi_gpu_sharded":
+            self.use_layer_offload = False
+            print(
+                f"[HFBridge] Tier 2a (multi_gpu_sharded, dtype={dtype}) enabled across GPUs.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+
         model_bytes = sum(p.numel() * p.element_size() for p in self.model.parameters())
-        free_vram_gb = (
-            float(device_profile.effective_vram_gb)
-            if device_profile is not None
-            else 0.0
-        )
-        free_vram_bytes = int(free_vram_gb * BYTES_PER_GB)
         can_fit_gpu = (
-            self.target_device != "cpu"
-            and free_vram_bytes > 0
-            and int(model_bytes * 3.0) < free_vram_bytes
+            self.execution_tier == "gpu_resident"
+            and self.target_device != "cpu"
+            and (free_vram_bytes == 0 or int(model_bytes * 3.0) < free_vram_bytes)
         )
 
         if can_fit_gpu:
             self.model.to(self.target_device)
             self.use_layer_offload = False
             print(
-                f"[HFBridge] Model ({model_bytes / BYTES_PER_GB:.2f} GB) fits safely in "
-                f"{self.target_device} ({free_vram_gb:.2f} GB VRAM) -> GPU-resident mode enabled.",
+                f"[HFBridge] Tier 1 (gpu_resident): model ({model_bytes / BYTES_PER_GB:.2f} GB) "
+                f"loaded on {self.target_device} ({free_vram_gb:.2f} GB VRAM).",
+                file=sys.stderr,
                 flush=True,
             )
         else:
             self.model.to("cpu")
             self.use_layer_offload = self.target_device != "cpu"
             if self.use_layer_offload:
+                self.execution_tier = "cpu_layer_offload"
                 print(
-                    f"[HFBridge] Model ({model_bytes / BYTES_PER_GB:.2f} GB) exceeds safe GPU headroom "
-                    f"({free_vram_gb:.2f} GB) -> Low-VRAM sequential layer-offload mode enabled.",
+                    f"[HFBridge] Tier 2b (cpu_layer_offload): model ({model_bytes / BYTES_PER_GB:.2f} GB) "
+                    f"streams 1 decoder layer at a time to {self.target_device}.",
+                    file=sys.stderr,
                     flush=True,
                 )
+            else:
+                self.execution_tier = "cpu_resident"
 
-        self.tokenizer: Any = None
+    def _init_meta_nvme_stream_model(self, trust_remote_code: bool) -> None:
+        """Tier 3: Zero-RAM `meta`-device model skeleton + per-module NVMe streaming hooks."""
+        torch = self.torch
+        transformers = self.transformers
+
         try:
-            self.tokenizer = transformers.AutoTokenizer.from_pretrained(
+            cfg = transformers.AutoConfig.from_pretrained(
                 str(self.model_dir),
                 trust_remote_code=trust_remote_code,
             )
-        except Exception:
-            self.tokenizer = None
+            with torch.device("meta"):
+                self.model = transformers.AutoModelForCausalLM.from_config(
+                    cfg,
+                    trust_remote_code=trust_remote_code,
+                )
+        except Exception as exc:
+            raise HFBridgeError(
+                f"Failed to initialize meta-device skeleton from '{self.model_dir}': {exc}"
+            ) from exc
 
-        self._saved_base_params: dict[str, Any] = {}
-        self._offloaded_layer_events = 0
+        _reinitialize_meta_buffers_on_cpu(self.model, torch)
+        self.model.eval()
+        self.decoder_layers = find_decoder_layers(self.model)
+        self._nvme_reader = _NVMeSafetensorsReader(self.model_dir, torch)
+        self.use_layer_offload = True
+
+        # Register NVMe materialize/evict hooks on: embeddings, each decoder layer, final_norm, lm_head
+        hook_targets: list[tuple[str, Any]] = []
+        seen_ids: set[int] = set()
+        name_by_id = {id(m): n for n, m in self.model.named_modules()}
+
+        def _add_target(mod: Any | None) -> None:
+            if mod is None or id(mod) in seen_ids:
+                return
+            seen_ids.add(id(mod))
+            hook_targets.append((name_by_id.get(id(mod), ""), mod))
+
+        if hasattr(self.model, "get_input_embeddings"):
+            _add_target(self.model.get_input_embeddings())
+        for layer in self.decoder_layers:
+            _add_target(layer)
+        base_m = getattr(self.model, "base_model", None)
+        if base_m is not None:
+            for norm_attr in ("norm", "final_layernorm", "ln_f", "final_layer_norm"):
+                _add_target(getattr(base_m, norm_attr, None))
+        if hasattr(self.model, "get_output_embeddings"):
+            _add_target(self.model.get_output_embeddings())
+
+        exec_dev = self.target_device if self.target_device != "cpu" else "cpu"
+        tie_emb = bool(getattr(self.model.config, "tie_word_embeddings", False))
+
+        for prefix, target_mod in hook_targets:
+            self._register_nvme_module_hooks(
+                module_prefix=prefix,
+                module=target_mod,
+                exec_device=exec_dev,
+                tie_word_embeddings=tie_emb,
+            )
+
+        print(
+            f"[HFBridge] Tier 3 (meta_nvme_stream): 0-RAM skeleton ready "
+            f"({len(self._nvme_reader.weight_map)} indexed NVMe tensors, "
+            f"{len(hook_targets)} streamed module units -> exec={exec_dev}).",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _read_nvme_or_overlay_tensor(
+        self,
+        full_name: str,
+        tie_word_embeddings: bool,
+    ) -> Any | None:
+        torch = self.torch
+        if self._overlay_store is not None:
+            if self._overlay_store.has_tensor(full_name):
+                t, from_ov = self._overlay_store.read_tensor(full_name)
+                if from_ov and isinstance(t, torch.Tensor):
+                    return t
+            elif (
+                tie_word_embeddings
+                and full_name == "lm_head.weight"
+                and self._nvme_reader is not None
+                and self._nvme_reader.tied_embed_key is not None
+                and self._overlay_store.has_tensor(self._nvme_reader.tied_embed_key)
+            ):
+                t, from_ov = self._overlay_store.read_tensor(self._nvme_reader.tied_embed_key)
+                if from_ov and isinstance(t, torch.Tensor):
+                    return t
+
+        if self._nvme_reader is not None:
+            return self._nvme_reader.read_tensor(full_name, tie_word_embeddings=tie_word_embeddings)
+        return None
+
+    def _register_nvme_module_hooks(
+        self,
+        module_prefix: str,
+        module: Any,
+        exec_device: str,
+        tie_word_embeddings: bool,
+    ) -> None:
+        torch = self.torch
+        backend = self.backend
+        compute_dtype = self._nvme_compute_dtype
+
+        # Precompute exact (submod, local_param_name, full_param_name, shape) plan once
+        param_plan: list[tuple[Any, str, str, tuple[int, ...]]] = []
+        for sub_name, sub_mod in module.named_modules():
+            for p_local, p_obj in list(sub_mod._parameters.items()):
+                if p_obj is None:
+                    continue
+                parts = [p for p in (module_prefix, sub_name, p_local) if p]
+                full_name = ".".join(parts)
+                param_plan.append((sub_mod, p_local, full_name, tuple(p_obj.shape)))
+
+        def _pre_hook(_mod: Any, args: Any, kwargs: Any):
+            for sub_mod, p_local, full_name, shape in param_plan:
+                raw_t = self._read_nvme_or_overlay_tensor(full_name, tie_word_embeddings)
+                if raw_t is None:
+                    real_t = torch.zeros(shape, dtype=compute_dtype, device=exec_device)
+                else:
+                    real_t = raw_t.to(device=exec_device, dtype=compute_dtype)
+                sub_mod._parameters[p_local] = torch.nn.Parameter(real_t, requires_grad=False)
+
+            new_args = _move_structure_to_device(args, exec_device, torch)
+            new_kwargs = _move_structure_to_device(kwargs, exec_device, torch)
+            return new_args, new_kwargs
+
+        def _post_hook(_mod: Any, _args: Any, _kwargs: Any, output: Any):
+            cpu_out = _move_structure_to_device(output, "cpu", torch)
+            for sub_mod, p_local, _full_name, shape in param_plan:
+                sub_mod._parameters[p_local] = torch.nn.Parameter(
+                    torch.empty(shape, dtype=compute_dtype, device="meta"),
+                    requires_grad=False,
+                )
+            self._offloaded_layer_events += 1
+            if exec_device != "cpu":
+                flush_accelerator_cache(backend, run_gc=False)
+            return cpu_out
+
+        self._nvme_hook_handles.append(
+            module.register_forward_pre_hook(_pre_hook, with_kwargs=True)
+        )
+        self._nvme_hook_handles.append(
+            module.register_forward_hook(_post_hook, with_kwargs=True)
+        )
 
     @property
     def model_device(self) -> str:
-        """Return the active device where model parameters currently reside."""
-        try:
-            return str(next(self.model.parameters()).device)
-        except StopIteration:
+        """Return the active input device expected for `input_ids`."""
+        if self.execution_tier == "meta_nvme_stream":
             return "cpu"
+        try:
+            if hasattr(self.model, "get_input_embeddings"):
+                emb = self.model.get_input_embeddings()
+                if emb is not None and hasattr(emb, "weight") and emb.weight.device.type != "meta":
+                    return str(emb.weight.device)
+            for p in self.model.parameters():
+                if p.device.type != "meta":
+                    return str(p.device)
+        except Exception:
+            pass
+        return "cpu"
 
     @property
     def vocab_size(self) -> int:
@@ -251,6 +650,10 @@ class HFForwardBridge:
 
     def apply_overlay_weights(self, store: SafeTensorMmapStore) -> int:
         """Apply modified overlay tensors from SafeTensorMmapStore onto the active model."""
+        if self.execution_tier == "meta_nvme_stream":
+            self._overlay_store = store
+            return len(store.dirty_tensor_names)
+
         dirty = store.dirty_tensor_names
         if not dirty:
             return 0
@@ -262,6 +665,8 @@ class HFForwardBridge:
                 if name not in named_params:
                     continue
                 param = named_params[name]
+                if param.device.type == "meta":
+                    continue
                 if name not in self._saved_base_params:
                     self._saved_base_params[name] = param.detach().cpu().clone()
                 updated_t, from_ov = store.read_tensor(name)
@@ -272,6 +677,11 @@ class HFForwardBridge:
 
     def restore_base_weights(self) -> int:
         """Restore any parameters previously modified by apply_overlay_weights."""
+        if self.execution_tier == "meta_nvme_stream":
+            had_ov = len(self._overlay_store.dirty_tensor_names) if self._overlay_store is not None else 0
+            self._overlay_store = None
+            return had_ov
+
         if not self._saved_base_params:
             return 0
         named_params = dict(self.model.named_parameters())
@@ -280,16 +690,22 @@ class HFForwardBridge:
             for name, orig in self._saved_base_params.items():
                 if name in named_params:
                     param = named_params[name]
-                    param.copy_(orig.to(device=param.device, dtype=param.dtype))
-                    restored += 1
+                    if param.device.type != "meta":
+                        param.copy_(orig.to(device=param.device, dtype=param.dtype))
+                        restored += 1
         self._saved_base_params.clear()
         return restored
 
     @contextmanager
     def sequential_layer_offload(self) -> Iterator[None]:
-        """Stream only the active decoder layer onto target_device during low-VRAM no_grad runs."""
+        """Stream active decoder layers onto target_device for Tier 2b (`cpu_layer_offload`).
+
+        Note: Tier 3 (`meta_nvme_stream`) maintains permanent per-module NVMe
+        materialization hooks, so this context is a clean pass-through for Tier 3.
+        """
         if (
-            not self.use_layer_offload
+            self.execution_tier != "cpu_layer_offload"
+            or not self.use_layer_offload
             or not self.decoder_layers
             or self.torch.is_grad_enabled()
         ):
@@ -485,7 +901,7 @@ class HFForwardBridge:
         do_sample: bool = False,
         strip_eos: bool = True,
     ) -> tuple[str, tuple[int, ...]]:
-        """Run real `model.generate()` with fast KV-cache when resident on GPU/CPU."""
+        """Run real `model.generate()` across all execution tiers."""
         ids = self.encode_text(prompt, max_length=512)
         dev = self.model_device
         input_ids = self.torch.tensor([ids], dtype=self.torch.long, device=dev)
@@ -531,7 +947,7 @@ class HFForwardBridge:
         valid_reply = len(gen_ids) > 0 and bool(gen_text.strip())
         note = (
             f"Live HF forward probe generated {len(gen_ids)} token(s) "
-            f"(thinking_tags={'detected' if emitted_pair else 'none'})."
+            f"(tier={self.execution_tier}, thinking_tags={'detected' if emitted_pair else 'none'})."
         )
         return LiveProbeResult(
             generated_text=gen_text,
@@ -543,6 +959,12 @@ class HFForwardBridge:
 
     def close(self) -> None:
         self.restore_base_weights()
+        for h in self._nvme_hook_handles:
+            h.remove()
+        self._nvme_hook_handles.clear()
+        if self._nvme_reader is not None:
+            self._nvme_reader.close()
+            self._nvme_reader = None
         flush_accelerator_cache(self.backend, run_gc=True)
         gc.collect()
 
