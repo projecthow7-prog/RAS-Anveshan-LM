@@ -209,7 +209,6 @@ def _reinitialize_meta_buffers_on_cpu(model: Any, torch_mod: Any) -> None:
         if not has_meta_buf:
             continue
 
-        # Standard Hugging Face RotaryEmbedding modules expose `rope_init_fn`
         if hasattr(mod, "rope_init_fn") and hasattr(mod, "config"):
             try:
                 inv_freq, attn_scale = mod.rope_init_fn(mod.config, device="cpu")
@@ -223,7 +222,6 @@ def _reinitialize_meta_buffers_on_cpu(model: Any, torch_mod: Any) -> None:
             except Exception:
                 pass
 
-        # Generic rotary / positional fallback for any remaining small meta buffers
         for bname, buf in list(mod._buffers.items()):
             if not isinstance(buf, torch_mod.Tensor) or buf.device.type != "meta":
                 continue
@@ -324,7 +322,6 @@ class HFForwardBridge:
         eff_ram_bytes = int(eff_ram_gb * BYTES_PER_GB)
         gpu_count = int(device_profile.gpu_count) if device_profile is not None else 0
 
-        # Resolve execution tier automatically when `auto`
         if execution_tier == "auto":
             has_safetensors = bool(list(self.model_dir.glob("*.safetensors")))
             est_f32_bytes = max(disk_bytes * 2, disk_bytes)
@@ -492,7 +489,6 @@ class HFForwardBridge:
         self._nvme_reader = _NVMeSafetensorsReader(self.model_dir, torch)
         self.use_layer_offload = True
 
-        # Register NVMe materialize/evict hooks on: embeddings, each decoder layer, final_norm, lm_head
         hook_targets: list[tuple[str, Any]] = []
         seen_ids: set[int] = set()
         name_by_id = {id(m): n for n, m in self.model.named_modules()}
@@ -570,7 +566,6 @@ class HFForwardBridge:
         backend = self.backend
         compute_dtype = self._nvme_compute_dtype
 
-        # Precompute exact (submod, local_param_name, full_param_name, shape) plan once
         param_plan: list[tuple[Any, str, str, tuple[int, ...]]] = []
         for sub_name, sub_mod in module.named_modules():
             for p_local, p_obj in list(sub_mod._parameters.items()):
@@ -675,6 +670,24 @@ class HFForwardBridge:
                     applied += 1
         return applied
 
+    def sync_overlay_weights(self, store: SafeTensorMmapStore) -> int:
+        """Synchronize model parameters with `store`, restoring any cleared overlay entries."""
+        if self.execution_tier == "meta_nvme_stream":
+            self._overlay_store = store
+            return len(store.dirty_tensor_names)
+
+        dirty_set = set(store.dirty_tensor_names)
+        named_params = dict(self.model.named_parameters())
+        with self.torch.no_grad():
+            for name in list(self._saved_base_params.keys()):
+                if name not in dirty_set:
+                    orig = self._saved_base_params.pop(name)
+                    if name in named_params and named_params[name].device.type != "meta":
+                        named_params[name].copy_(
+                            orig.to(device=named_params[name].device, dtype=named_params[name].dtype)
+                        )
+        return self.apply_overlay_weights(store)
+
     def restore_base_weights(self) -> int:
         """Restore any parameters previously modified by apply_overlay_weights."""
         if self.execution_tier == "meta_nvme_stream":
@@ -698,11 +711,7 @@ class HFForwardBridge:
 
     @contextmanager
     def sequential_layer_offload(self) -> Iterator[None]:
-        """Stream active decoder layers onto target_device for Tier 2b (`cpu_layer_offload`).
-
-        Note: Tier 3 (`meta_nvme_stream`) maintains permanent per-module NVMe
-        materialization hooks, so this context is a clean pass-through for Tier 3.
-        """
+        """Stream active decoder layers onto target_device for Tier 2b (`cpu_layer_offload`)."""
         if (
             self.execution_tier != "cpu_layer_offload"
             or not self.use_layer_offload
@@ -779,6 +788,61 @@ class HFForwardBridge:
             except Exception:
                 pass
         return " ".join(f"tok_{int(t)}" for t in token_ids)
+
+    def capture_module_inputs(
+        self,
+        token_ids: Sequence[int],
+        param_or_module_names: Sequence[str],
+    ) -> dict[str, Any]:
+        """Capture 2D float32 CPU input activations `[num_tokens, in_dim]` for named modules."""
+        ids = self._sanitize_token_ids(token_ids)
+        dev = self.model_device
+        input_ids = self.torch.tensor([ids], dtype=self.torch.long, device=dev)
+
+        modules_by_name = dict(self.model.named_modules())
+        captured: dict[str, list[Any]] = {}
+        handles: list[Any] = []
+
+        for raw_name in param_or_module_names:
+            mod_name = raw_name
+            for suffix in (".weight", ".bias"):
+                if mod_name.endswith(suffix):
+                    mod_name = mod_name[: -len(suffix)]
+                    break
+            mod = modules_by_name.get(mod_name)
+            if mod is None:
+                continue
+
+            def _make_pre_hook(key: str):
+                def _pre(_m: Any, args: Any) -> None:
+                    if not args:
+                        return
+                    inp = args[0]
+                    if isinstance(inp, self.torch.Tensor):
+                        mat = inp.detach().to("cpu", dtype=self.torch.float32)
+                        if mat.ndim >= 2:
+                            mat = mat.reshape(-1, int(mat.shape[-1]))
+                            if mat.shape[0] > 0:
+                                captured.setdefault(key, []).append(mat)
+
+                return _pre
+
+            handles.append(mod.register_forward_pre_hook(_make_pre_hook(raw_name)))
+
+        try:
+            with self.torch.no_grad(), self.sequential_layer_offload():
+                self.model(input_ids=input_ids, use_cache=False)
+        finally:
+            for h in handles:
+                h.remove()
+
+        merged: dict[str, Any] = {}
+        for key, chunks in captured.items():
+            if len(chunks) == 1:
+                merged[key] = chunks[0]
+            elif chunks:
+                merged[key] = self.torch.cat(chunks, dim=0)
+        return merged
 
     def capture_forward_states(
         self,
@@ -900,6 +964,7 @@ class HFForwardBridge:
         max_new_tokens: int = 96,
         do_sample: bool = False,
         strip_eos: bool = True,
+        repetition_penalty: float | None = None,
     ) -> tuple[str, tuple[int, ...]]:
         """Run real `model.generate()` across all execution tiers."""
         ids = self.encode_text(prompt, max_length=512)
@@ -912,15 +977,19 @@ class HFForwardBridge:
         if pad_id is None:
             pad_id = 0
 
+        gen_kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "max_new_tokens": max(1, int(max_new_tokens)),
+            "do_sample": do_sample,
+            "use_cache": not self.use_layer_offload,
+            "pad_token_id": int(pad_id),
+        }
+        if repetition_penalty is not None and float(repetition_penalty) > 1.0:
+            gen_kwargs["repetition_penalty"] = float(repetition_penalty)
+
         with self.torch.no_grad(), self.sequential_layer_offload():
-            out_ids = self.model.generate(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                max_new_tokens=max(1, int(max_new_tokens)),
-                do_sample=do_sample,
-                use_cache=not self.use_layer_offload,
-                pad_token_id=int(pad_id),
-            )
+            out_ids = self.model.generate(**gen_kwargs)
 
         new_ids = tuple(int(x) for x in out_ids[0, input_ids.shape[1] :].detach().to("cpu").tolist())
         text = self.decode_tokens(new_ids, strip_eos=strip_eos)

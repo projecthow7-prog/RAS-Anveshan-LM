@@ -2,13 +2,15 @@
 
 Resolves either a local model directory or a Hugging Face Hub repository into a
 ModelManifest without loading tensor payloads into RAM or VRAM. Supports
-metadata-only fetching for fast scanning and pure-Python safetensors header
+metadata-only fetching for fast scanning, smart scratch/temp storage routing
+for HF Hub caches and model downloads, and pure-Python safetensors header
 inspection so tensor-to-shard mappings work across every device.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import json
 from pathlib import Path
 import re
@@ -16,6 +18,7 @@ import struct
 from typing import Any, Callable, Sequence
 
 from config.env_loader import AvishkarConfig
+from core.storage_resolver import ResolvedStorage, resolve_temp_storage
 from io_hf.hf_auth import create_hf_api, is_local_model_path, validate_repo_id
 
 MAX_SAFETENSORS_HEADER_BYTES = 256 * 1024 * 1024  # 256 MiB safety cap
@@ -229,6 +232,46 @@ def _select_download_patterns(
     return None, ignore
 
 
+def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
+
+
+def resolve_model_download_paths(
+    config: AvishkarConfig,
+    repo_id: str,
+    storage: ResolvedStorage | None = None,
+    auto_resolve_storage: bool = False,
+) -> tuple[Path, Path | None]:
+    """Resolve `(local_model_dir, hf_hub_cache_dir)` using ResolvedStorage when active."""
+    sanitized = _sanitize_cache_dirname(repo_id)
+    active_storage = storage
+
+    if active_storage is None:
+        raw_temp = getattr(config, "temp_storage_dir", "auto").strip()
+        is_explicit_temp = bool(raw_temp) and raw_temp.lower() != "auto"
+        if is_explicit_temp or auto_resolve_storage:
+            active_storage = resolve_temp_storage(
+                temp_storage_dir=raw_temp or "auto",
+                cache_dir=config.cache_dir,
+                create_dirs=True,
+            )
+
+    if active_storage is not None:
+        active_storage.apply_hf_env(overwrite=True)
+        local_target = (active_storage.model_download_dir / sanitized).resolve()
+        return local_target, active_storage.hf_hub_cache.resolve()
+
+    local_target = (config.cache_dir / "models" / sanitized).resolve()
+    return local_target, None
+
+
 def fetch_model(
     config: AvishkarConfig,
     model_id: str | None = None,
@@ -236,6 +279,8 @@ def fetch_model(
     metadata_only: bool = False,
     downloader: Callable[..., str] | None = None,
     file_lister: Callable[[str], Sequence[str]] | None = None,
+    storage: ResolvedStorage | None = None,
+    auto_resolve_storage: bool = False,
 ) -> ModelManifest:
     """Resolve a local model directory or download from Hugging Face Hub safely."""
     target_ref = (model_id if model_id is not None else config.base_model_id).strip()
@@ -249,7 +294,12 @@ def fetch_model(
             metadata_only=metadata_only,
         )
 
-    local_target = (config.cache_dir / "models" / _sanitize_cache_dirname(validated_ref)).resolve()
+    local_target, hub_cache_dir = resolve_model_download_paths(
+        config=config,
+        repo_id=validated_ref,
+        storage=storage,
+        auto_resolve_storage=auto_resolve_storage,
+    )
     local_target.mkdir(parents=True, exist_ok=True)
     token = config.hf_token.strip() or None
 
@@ -266,14 +316,17 @@ def fetch_model(
     allow_patterns, ignore_patterns = _select_download_patterns(repo_files, metadata_only)
 
     if downloader is not None:
-        resolved_dir = downloader(
-            repo_id=validated_ref,
-            local_dir=str(local_target),
-            revision=revision,
-            token=token,
-            allow_patterns=allow_patterns,
-            ignore_patterns=ignore_patterns,
-        )
+        dl_kwargs: dict[str, Any] = {
+            "repo_id": validated_ref,
+            "local_dir": str(local_target),
+            "revision": revision,
+            "token": token,
+            "allow_patterns": allow_patterns,
+            "ignore_patterns": ignore_patterns,
+        }
+        if hub_cache_dir is not None and _callable_accepts_kwarg(downloader, "cache_dir"):
+            dl_kwargs["cache_dir"] = str(hub_cache_dir)
+        resolved_dir = downloader(**dl_kwargs)
     else:
         try:
             from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
@@ -282,15 +335,19 @@ def fetch_model(
                 "huggingface_hub is required to download remote Hugging Face models."
             ) from exc
 
+        snap_kwargs: dict[str, Any] = {
+            "repo_id": validated_ref,
+            "revision": revision,
+            "local_dir": str(local_target),
+            "token": token,
+            "allow_patterns": allow_patterns,
+            "ignore_patterns": ignore_patterns,
+        }
+        if hub_cache_dir is not None:
+            snap_kwargs["cache_dir"] = str(hub_cache_dir)
+
         try:
-            resolved_dir = snapshot_download(
-                repo_id=validated_ref,
-                revision=revision,
-                local_dir=str(local_target),
-                token=token,
-                allow_patterns=allow_patterns,
-                ignore_patterns=ignore_patterns,
-            )
+            resolved_dir = snapshot_download(**snap_kwargs)
         except Exception as exc:
             raise ModelFetchError(
                 f"Failed to fetch model '{validated_ref}' from Hugging Face Hub: {exc}"

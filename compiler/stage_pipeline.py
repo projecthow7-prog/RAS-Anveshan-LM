@@ -1,16 +1,23 @@
-"""Production Two-Stage Weight Compilation Pipeline (Constant-RAM Streaming).
+"""Production Three-Stage Weight Compilation Pipeline (Constant-RAM Streaming).
 
 Orchestrates unlimited-dataset, zero-limit weight compilation across Dense and
 Sparse-MoE models:
+0. Stage 0 — Protected Language Pruning (Runs right after model load, before Stage 1):
+   Two-tier pruning that dampens non-target scripts in `embed_tokens`/`lm_head`
+   to `other_language_retention` (0.01) without changing `vocab_size`, and
+   prunes non-target activations in decoder layers strictly inside the
+   orthogonal null-space of Protected Probes (hi, en, hinglish, code) with
+   automatic per-layer PPL rollback.
 1. Stage 1 — Pre-Compile (Optional with clean Auto-Skip when HF_PRETRAIN_REPO is empty):
-   Streams the ENTIRE plain-text / JSONL pretrain corpus into overlapping token
-   chunks in constant host RAM (macro-batches) and compiles into `knowledge_layers`.
+   Streams the ENTIRE plain-text / JSONL pretrain corpus in exact order into
+   overlapping token chunks in constant host RAM (macro-batches) and compiles
+   into `knowledge_layers`.
 2. Stage 2 — Fine-Compile:
-   Streams ALL exact-schema finetune records in constant-RAM macro-batches,
-   applying the strict Thinking vs Non-Thinking switch + native `chat_template`,
-   and compiles target answer/thinking tokens jointly across Dense projections
-   and router-aligned MoE experts while carrying `running_diag_c0` across
-   macro-batches to prevent catastrophic forgetting.
+   Streams ALL exact-schema finetune records in exact order in constant-RAM
+   macro-batches, applying the strict Thinking vs Non-Thinking switch + native
+   `chat_template`, and compiles target answer/thinking tokens jointly across
+   Dense projections and router-aligned MoE experts while carrying
+   `running_diag_c0` across macro-batches to prevent catastrophic forgetting.
 3. Explicit `--synthetic-dev` Mode:
    Preserved strictly for offline deterministic tests without HF models.
 """
@@ -27,6 +34,11 @@ from compiler.dataset_compiler import (
     CompiledPretrainSample,
     DatasetCompileStats,
     DatasetCompiler,
+)
+from compiler.language_pruner import (
+    LanguagePruningConfig,
+    ProtectedLanguagePruner,
+    Stage0PruningReport,
 )
 from compiler.target_value_solver import (
     SequenceTrainingItem,
@@ -64,7 +76,7 @@ OUT_PROJ_SUFFIXES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class PipelineConfig:
-    """Execution parameters for the production two-stage compilation pipeline."""
+    """Execution parameters for the production weight compilation pipeline."""
 
     max_pretrain_records: int | None = None
     max_finetune_records: int | None = None
@@ -76,6 +88,7 @@ class PipelineConfig:
     target_solve_config: TargetValueSolveConfig = field(
         default_factory=TargetValueSolveConfig
     )
+    language_pruning_config: LanguagePruningConfig | None = None
 
 
 @dataclass
@@ -129,7 +142,7 @@ class StageReport:
 
 @dataclass
 class TwoStageCompilationReport:
-    """Combined Stage 1 + Stage 2 + Micro-Polish compilation summary."""
+    """Combined Stage 0 + Stage 1 + Stage 2 + Micro-Polish compilation summary."""
 
     model_source: str
     is_thinking_model: bool
@@ -141,6 +154,7 @@ class TwoStageCompilationReport:
     peak_resident_bytes: int = 0
     final_resident_bytes: int = 0
     used_real_activations: bool = False
+    stage0: Stage0PruningReport | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -148,6 +162,7 @@ class TwoStageCompilationReport:
             "is_thinking_model": self.is_thinking_model,
             "is_moe_model": self.is_moe_model,
             "used_real_activations": self.used_real_activations,
+            "stage0": self.stage0.to_dict() if self.stage0 is not None else None,
             "stage1": self.stage1.to_dict(),
             "stage2": self.stage2.to_dict(),
             "micro_polish_runs": [r.to_dict() for r in self.micro_polish_runs],
@@ -304,7 +319,7 @@ def _filter_output_projections(targets: Sequence[tuple[str, str]]) -> list[tuple
 
 
 class TwoStageCompilerPipeline:
-    """Orchestrates Stage 1 Pre-Compile, Stage 2 Fine-Compile, Micro-Polish, and Rollback."""
+    """Orchestrates Stage 0 Language Pruning, Stage 1 Pre-Compile, Stage 2 Fine-Compile, Micro-Polish, and Rollback."""
 
     def __init__(
         self,
@@ -331,6 +346,26 @@ class TwoStageCompilerPipeline:
         )
         self.dataset_compiler = DatasetCompiler(profile, tokenizer=effective_tokenizer)
         self.weight_compiler = WeightCompiler(profile, config=self.pipeline_config.update_config)
+        self.language_pruning_config = (
+            self.pipeline_config.language_pruning_config
+            if self.pipeline_config.language_pruning_config is not None
+            else LanguagePruningConfig(
+                enabled=bool(getattr(self.config, "enable_language_pruning", True)),
+                protected_languages=tuple(
+                    getattr(self.config, "protected_languages", ("hi", "en", "hinglish", "code"))
+                ),
+                other_language_retention=float(
+                    getattr(self.config, "other_language_retention", 0.01)
+                ),
+                max_ppl_ratio=float(
+                    getattr(self.config, "language_prune_max_ppl_ratio", 1.05)
+                ),
+            )
+        )
+        self.language_pruner = ProtectedLanguagePruner(
+            profile=profile,
+            config=self.language_pruning_config,
+        )
         self.target_solver = (
             TargetValueSolver(hf_bridge, config=self.pipeline_config.target_solve_config)
             if self.use_real_activations
@@ -341,6 +376,7 @@ class TwoStageCompilerPipeline:
             max_selected_experts=self.pipeline_config.max_active_experts_per_layer,
         )
         self._stage_modified_history: dict[str, set[str]] = {
+            "stage0_language_pruning": set(),
             "stage1_precompile": set(),
             "stage2_finecompile": set(),
             "micro_polish": set(),
@@ -430,6 +466,30 @@ class TwoStageCompilerPipeline:
         self._merge_moe_trace(trace)
         assert self._last_moe_trace is not None
         return trace.active_experts_by_layer(), self._last_moe_trace.preserved_expert_ratio()
+
+    def run_stage0_language_pruning(
+        self,
+        perplexity_override_fn: Callable[[int | None], float] | None = None,
+    ) -> Stage0PruningReport:
+        """Stage 0: Two-tier Protected Language Pruning right after model load (before Stage 1)."""
+        if not self.use_real_activations or self.hf_bridge is None:
+            return Stage0PruningReport(
+                executed=False,
+                skipped=True,
+                skip_reason="No live HFForwardBridge available (synthetic_dev mode).",
+                protected_languages=self.language_pruning_config.protected_languages,
+                other_language_retention=self.language_pruning_config.other_language_retention,
+                max_ppl_ratio=self.language_pruning_config.max_ppl_ratio,
+            )
+
+        report = self.language_pruner.prune(
+            streamer=self.streamer,
+            hf_bridge=self.hf_bridge,
+            perplexity_override_fn=perplexity_override_fn,
+        )
+        for t_name in report.tensors_modified:
+            self._stage_modified_history["stage0_language_pruning"].add(t_name)
+        return report
 
     def _compile_band_real_memit(
         self,
@@ -558,7 +618,6 @@ class TwoStageCompilerPipeline:
                         )
                     )
 
-                # Non-standard unaligned parameter fallback (only if router alignment could not match)
                 if unaligned_names:
                     lead_item = items[0]
                     for p_name in unaligned_names:
@@ -609,7 +668,7 @@ class TwoStageCompilerPipeline:
         source_override: str | None = None,
         stream_loader: Callable[..., Iterator[Any]] | None = None,
     ) -> StageReport:
-        """Stage 1: Stream the ENTIRE pretrain corpus in constant-RAM macro-batches into `knowledge_layers`."""
+        """Stage 1: Stream the ENTIRE pretrain corpus in exact order into `knowledge_layers`."""
         effective_source = (
             self.config.hf_pretrain_repo if source_override is None else source_override
         ).strip()
@@ -744,7 +803,7 @@ class TwoStageCompilerPipeline:
         source_override: str | None = None,
         stream_loader: Callable[..., Iterator[Any]] | None = None,
     ) -> StageReport:
-        """Stage 2: Stream ALL exact-schema finetune records in constant-RAM macro-batches."""
+        """Stage 2: Stream ALL exact-schema finetune records in exact order in constant-RAM macro-batches."""
         effective_source = (
             self.config.hf_finetune_repo if source_override is None else source_override
         ).strip()
@@ -808,7 +867,6 @@ class TwoStageCompilerPipeline:
                 )
                 report.moe_preserved_expert_ratio = preserved_ratio
 
-                # 1. Knowledge/Identity band
                 know_mode = (
                     "thinking_and_assistant"
                     if self.profile.thinking.is_thinking_model
@@ -836,7 +894,6 @@ class TwoStageCompilerPipeline:
                                 report.tensors_modified.append(m.tensor_name)
                                 self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
 
-                # 2. Thinking/Reasoning band (ONLY when Thinking model has Max_Thinking tokens)
                 if self.profile.thinking.is_thinking_model and thinking_layers:
                     thinking_items = _build_finetune_training_items(
                         macro_samples,
@@ -860,7 +917,6 @@ class TwoStageCompilerPipeline:
                                     report.tensors_modified.append(m.tensor_name)
                                     self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
 
-                # 3. Conversation/Style band
                 assistant_items = _build_finetune_training_items(
                     macro_samples,
                     target_mode="assistant",
@@ -1006,8 +1062,11 @@ class TwoStageCompilerPipeline:
         if stage_name in self._stage_modified_history:
             self._stage_modified_history[stage_name].clear()
         if self.hf_bridge is not None:
-            self.hf_bridge.restore_base_weights()
-            self.hf_bridge.apply_overlay_weights(self.streamer.store)
+            if hasattr(self.hf_bridge, "sync_overlay_weights"):
+                self.hf_bridge.sync_overlay_weights(self.streamer.store)
+            else:
+                self.hf_bridge.restore_base_weights()
+                self.hf_bridge.apply_overlay_weights(self.streamer.store)
         return removed
 
     def rollback_all(self) -> int:
@@ -1026,8 +1085,12 @@ class TwoStageCompilerPipeline:
         finetune_source: str | None = None,
         pretrain_loader: Callable[..., Iterator[Any]] | None = None,
         finetune_loader: Callable[..., Iterator[Any]] | None = None,
+        stage0_perplexity_override_fn: Callable[[int | None], float] | None = None,
     ) -> TwoStageCompilationReport:
-        """Execute Stage 1 (or auto-skip) followed by Stage 2 and return full telemetry."""
+        """Execute Stage 0 (Language Pruning), Stage 1 (or auto-skip), and Stage 2."""
+        stage0_report = self.run_stage0_language_pruning(
+            perplexity_override_fn=stage0_perplexity_override_fn,
+        )
         stage1_report = self.run_stage1_precompile(
             source_override=pretrain_source,
             stream_loader=pretrain_loader,
@@ -1041,6 +1104,7 @@ class TwoStageCompilerPipeline:
             model_source=self.profile.model_source,
             is_thinking_model=self.profile.thinking.is_thinking_model,
             is_moe_model=self.profile.topology.moe.is_moe,
+            stage0=stage0_report,
             stage1=stage1_report,
             stage2=stage2_report,
             all_modified_tensors=all_modified,

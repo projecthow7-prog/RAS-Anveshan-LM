@@ -11,12 +11,16 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 VALID_INTERFACES = frozenset({"auto", "cli", "telegram"})
 VALID_BACKENDS = frozenset({"auto", "cuda", "rocm", "mps", "cpu", "control"})
 VALID_NATIVE_ACCEL = frozenset({"auto", "rust", "python"})
 VALID_TRITON_MODES = frozenset({"auto", "true", "false"})
+DEFAULT_PROTECTED_LANGUAGES: tuple[str, ...] = ("hi", "en", "hinglish", "code")
+
+_LANG_TOKEN_RE = re.compile(r"^[a-z0-9_+-]+$")
 
 
 class ConfigValidationError(ValueError):
@@ -121,6 +125,7 @@ def _parse_float(
     min_value: float,
     strict_min: bool,
     errors: list[str],
+    max_value: float | None = None,
 ) -> float:
     cleaned = raw.strip()
     if cleaned == "":
@@ -136,6 +141,28 @@ def _parse_float(
     if strict_min and value <= min_value:
         errors.append(f"{name} must be > {min_value}, got {value}")
     elif not strict_min and value < min_value:
+        errors.append(f"{name} must be >= {min_value}, got {value}")
+    if max_value is not None and value > max_value:
+        errors.append(f"{name} must be <= {max_value}, got {value}")
+    return value
+
+
+def _parse_int(
+    name: str,
+    raw: str,
+    default: int,
+    min_value: int,
+    errors: list[str],
+) -> int:
+    cleaned = raw.strip()
+    if cleaned == "":
+        return default
+    try:
+        value = int(cleaned)
+    except ValueError:
+        errors.append(f"{name} must be an integer, got {raw!r}")
+        return default
+    if value < min_value:
         errors.append(f"{name} must be >= {min_value}, got {value}")
     return value
 
@@ -164,6 +191,35 @@ def _parse_enum(
         errors.append(f"{name} must be one of [{choices}], got {raw!r}")
         return default
     return cleaned
+
+
+def _parse_protected_languages(
+    name: str,
+    raw: str,
+    default: tuple[str, ...],
+    errors: list[str],
+) -> tuple[str, ...]:
+    cleaned = raw.strip()
+    if cleaned == "":
+        return default
+
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for part in cleaned.split(","):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        if not _LANG_TOKEN_RE.match(tok):
+            errors.append(f"{name} contains invalid language token {part!r}")
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            parsed.append(tok)
+
+    if not parsed:
+        errors.append(f"{name} must list at least one protected language/group, got {raw!r}")
+        return default
+    return tuple(parsed)
 
 
 def mask_secret(secret: str) -> str:
@@ -198,6 +254,13 @@ class AvishkarConfig:
     artifacts_dir: Path
     cache_dir: Path
     source_env_file: Path | None = None
+    temp_storage_dir: str = "auto"
+    enable_language_pruning: bool = True
+    protected_languages: tuple[str, ...] = DEFAULT_PROTECTED_LANGUAGES
+    other_language_retention: float = 0.01
+    language_prune_max_ppl_ratio: float = 1.05
+    thinking_max_new_tokens: int = 512
+    thinking_repetition_penalty: float = 1.08
 
     @property
     def has_pretrain_stage(self) -> bool:
@@ -256,6 +319,13 @@ class AvishkarConfig:
             "enable_triton": self.enable_triton,
             "artifacts_dir": str(self.artifacts_dir),
             "cache_dir": str(self.cache_dir),
+            "temp_storage_dir": self.temp_storage_dir,
+            "enable_language_pruning": self.enable_language_pruning,
+            "protected_languages": list(self.protected_languages),
+            "other_language_retention": self.other_language_retention,
+            "language_prune_max_ppl_ratio": self.language_prune_max_ppl_ratio,
+            "thinking_max_new_tokens": self.thinking_max_new_tokens,
+            "thinking_repetition_penalty": self.thinking_repetition_penalty,
             "has_pretrain_stage": self.has_pretrain_stage,
             "has_telegram_config": self.has_telegram_config,
             "source_env_file": str(self.source_env_file) if self.source_env_file else "<none>",
@@ -309,6 +379,50 @@ def load_config(
 
     artifacts_dir = Path(get_str("ARTIFACTS_DIR") or "artifacts")
     cache_dir = Path(get_str("CACHE_DIR") or ".cache/avishkar")
+    temp_storage_dir = get_str("TEMP_STORAGE_DIR") or "auto"
+
+    enable_language_pruning = _parse_bool(
+        "ENABLE_LANGUAGE_PRUNING", get_str("ENABLE_LANGUAGE_PRUNING"), True, errors
+    )
+    protected_languages = _parse_protected_languages(
+        "PROTECTED_LANGUAGES",
+        get_str("PROTECTED_LANGUAGES"),
+        DEFAULT_PROTECTED_LANGUAGES,
+        errors,
+    )
+    other_language_retention = _parse_float(
+        "OTHER_LANGUAGE_RETENTION",
+        get_str("OTHER_LANGUAGE_RETENTION"),
+        0.01,
+        0.0,
+        False,
+        errors,
+        max_value=1.0,
+    )
+    language_prune_max_ppl_ratio = _parse_float(
+        "LANGUAGE_PRUNE_MAX_PPL_RATIO",
+        get_str("LANGUAGE_PRUNE_MAX_PPL_RATIO"),
+        1.05,
+        1.0,
+        False,
+        errors,
+    )
+    thinking_max_new_tokens = _parse_int(
+        "THINKING_MAX_NEW_TOKENS",
+        get_str("THINKING_MAX_NEW_TOKENS"),
+        512,
+        1,
+        errors,
+    )
+    thinking_repetition_penalty = _parse_float(
+        "THINKING_REPETITION_PENALTY",
+        get_str("THINKING_REPETITION_PENALTY"),
+        1.08,
+        1.0,
+        False,
+        errors,
+        max_value=2.5,
+    )
 
     if errors:
         raise ConfigValidationError(errors)
@@ -332,4 +446,11 @@ def load_config(
         artifacts_dir=artifacts_dir,
         cache_dir=cache_dir,
         source_env_file=env_path if env_path.exists() else None,
+        temp_storage_dir=temp_storage_dir,
+        enable_language_pruning=enable_language_pruning,
+        protected_languages=protected_languages,
+        other_language_retention=other_language_retention,
+        language_prune_max_ppl_ratio=language_prune_max_ppl_ratio,
+        thinking_max_new_tokens=thinking_max_new_tokens,
+        thinking_repetition_penalty=thinking_repetition_penalty,
     )

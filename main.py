@@ -1,12 +1,12 @@
 """Avishkar-Core v3 — Master Orchestrator Entrypoint.
 
 Connects all 8 Subsystems cleanly for Billion-to-Trillion models & Unlimited Datasets:
-  1. Config (.env) + Device & Environment Probe
-  2. HF Auth + Model Fetcher + Constant-RAM Dataset Streamer (Zero Hard Data Limits)
+  1. Config (.env) + Device & Environment Probe + Smart Non-TMPFS Scratch Storage Resolver
+  2. HF Auth + Model Fetcher (Temp-Routed) + Constant-RAM Dataset Streamer (Zero Hard Data Limits)
   3. Micro-Plugin Adapter Registry + Universal Model Scanner -> artifacts/model_profile.json
   4. Exact-Schema Dataset & Identity-Clean ChatTemplate Compiler (Thinking/Non-Thinking Switch)
   5. Zero-Leak Layer-by-Layer Streamer + Tiered VRAM/Multi-GPU/Meta-NVMe HFForwardBridge
-  6. Suffix-Autograd & Router-Aligned MEMIT Compiler + O(k) Reservoir Eval Gate
+  6. Stage 0 Protected Language Pruner + Suffix-Autograd & Router-Aligned MEMIT Compiler + O(k) Reservoir Eval Gate
   7. Dual Control Interface (Local CLI vs Admin-Locked Telegram Bot Terminal)
   8. Verification-Gated Identity-Clean Sharded Safetensors Exporter & Resumable HF Auto-Uploader
 """
@@ -20,9 +20,10 @@ import json
 import math
 from pathlib import Path
 import random
-import re
+import sys
 from typing import Any, Callable, Mapping, Sequence, TextIO
 
+from compiler.language_pruner import LanguagePruningConfig
 from compiler.stage_pipeline import (
     PipelineConfig,
     TwoStageCompilationReport,
@@ -45,6 +46,7 @@ from compiler.weight_compiler import WeightUpdateConfig
 from config.env_loader import AvishkarConfig, load_config
 from core.device_probe import DeviceProfile, probe_device
 from core.env_detector import EnvironmentProfile, detect_environment
+from core.storage_resolver import ResolvedStorage, resolve_temp_storage
 from io_hf.dataset_streamer import stream_finetune_dataset
 from io_hf.hf_auth import HFAuthStatus, verify_hf_auth
 from io_hf.model_fetcher import ModelManifest, fetch_model
@@ -62,10 +64,39 @@ from scanner.profile_reporter import save_and_report_profile
 from ui.cli_terminal import TerminalHooks
 from ui.interface_router import InterfaceRouter
 
+NON_THINKING_MAX_NEW_TOKENS = 96
+MIN_THINKING_MAX_NEW_TOKENS = 512
+
 
 def sanitize_vendor_identity_text(text: str) -> str:
     """Scrub hardcoded base-model vendor identity defaults from rendered prompts."""
     return sanitize_chat_template_vendor_identity(text) or text
+
+
+def resolve_generation_params(
+    profile: ModelProfile,
+    config: AvishkarConfig,
+    non_thinking_max_new_tokens: int = NON_THINKING_MAX_NEW_TOKENS,
+    thinking_max_new_tokens_override: int | None = None,
+    thinking_repetition_penalty_override: float | None = None,
+) -> tuple[int, float | None]:
+    """Select safe generation budget: 96 for Non-Thinking, >=512 + penalty for Thinking models."""
+    if profile.thinking.is_thinking_model:
+        raw_budget = (
+            int(thinking_max_new_tokens_override)
+            if thinking_max_new_tokens_override is not None
+            else int(getattr(config, "thinking_max_new_tokens", MIN_THINKING_MAX_NEW_TOKENS))
+        )
+        max_new = max(MIN_THINKING_MAX_NEW_TOKENS, raw_budget)
+        raw_penalty = (
+            float(thinking_repetition_penalty_override)
+            if thinking_repetition_penalty_override is not None
+            else float(getattr(config, "thinking_repetition_penalty", 1.08))
+        )
+        rep_penalty = raw_penalty if raw_penalty > 1.0 else None
+        return max_new, rep_penalty
+
+    return max(1, int(non_thinking_max_new_tokens)), None
 
 
 @dataclass
@@ -80,6 +111,7 @@ class OrchestratorRunResult:
     model_profile: ModelProfile
     profile_artifact_path: Path
     execution_tier: str = "none"
+    temp_storage: ResolvedStorage | None = None
     compile_report: TwoStageCompilationReport | None = None
     verification_report: VerificationReport | None = None
     export_manifest: ExportManifest | None = None
@@ -91,6 +123,7 @@ class OrchestratorRunResult:
             "config": self.config_safe,
             "device": self.device_profile.to_dict(),
             "environment": self.env_profile.to_dict(),
+            "temp_storage": self.temp_storage.to_dict() if self.temp_storage else None,
             "auth": self.auth_status.to_dict(),
             "manifest": self.manifest.to_dict(),
             "profile_artifact_path": str(self.profile_artifact_path),
@@ -181,7 +214,8 @@ def _build_real_hf_responder(
     bridge: HFForwardBridge,
     streamer: LayerStreamer,
     profile: ModelProfile,
-    max_new_tokens: int = 96,
+    max_new_tokens: int = NON_THINKING_MAX_NEW_TOKENS,
+    repetition_penalty: float | None = None,
 ) -> Callable[[str | VerificationCase], str]:
     """Real responder that applies compiled overlay weights and runs `model.generate()`."""
     template_engine = ChatTemplateEngine(profile)
@@ -211,6 +245,7 @@ def _build_real_hf_responder(
             max_new_tokens=max_new_tokens,
             do_sample=False,
             strip_eos=True,
+            repetition_penalty=repetition_penalty,
         )
         return generated_text
 
@@ -284,6 +319,10 @@ def run_avishkar_pipeline(
     verification_thresholds: VerificationThresholds | None = None,
     update_config: WeightUpdateConfig | None = None,
     target_solve_config: TargetValueSolveConfig | None = None,
+    language_pruning_config: LanguagePruningConfig | None = None,
+    thinking_max_new_tokens: int | None = None,
+    thinking_repetition_penalty: float | None = None,
+    resolved_storage: ResolvedStorage | None = None,
     cli_input: TextIO | None = None,
     cli_output: TextIO | None = None,
     telegram_sender: Callable[[int, str], None] | None = None,
@@ -291,7 +330,7 @@ def run_avishkar_pipeline(
     display_profile: bool = True,
 ) -> OrchestratorRunResult:
     """Execute the full Avishkar-Core v3 workflow across all 8 Subsystems."""
-    # --- Subsystem 1: Master .env + Device & Environment Probe ---
+    # --- Subsystem 1: Master .env + Device, Environment & Smart Temp Storage Probe ---
     config = load_config(env_file=env_file, environ=environ)
     device_profile = probe_device(config=config, environ=environ)
     env_profile = detect_environment(
@@ -299,14 +338,33 @@ def run_avishkar_pipeline(
         environ=environ,
         is_tty=is_tty_override,
     )
+    temp_storage = (
+        resolved_storage
+        if resolved_storage is not None
+        else resolve_temp_storage(
+            temp_storage_dir=config.temp_storage_dir,
+            env_profile=env_profile,
+            cache_dir=config.cache_dir,
+            environ=environ,
+            create_dirs=True,
+        )
+    )
+    temp_storage.apply_hf_env(overwrite=True)
+    print(f"[StorageResolver] {temp_storage.summary_line()}", file=sys.stderr, flush=True)
+    for warn in temp_storage.warnings:
+        print(f"[StorageResolver][WARN] {warn}", file=sys.stderr, flush=True)
 
-    # --- Subsystem 2: Safe HF Auth & Model Manifest Fetch ---
+    # --- Subsystem 2: Safe HF Auth & Model Manifest Fetch (Temp-Routed) ---
     auth_status = verify_hf_auth(
         config,
         allow_network=allow_network_auth,
         api_client=hf_api_client,
     )
-    manifest = fetch_model(config, metadata_only=scan_only)
+    manifest = fetch_model(
+        config,
+        metadata_only=scan_only,
+        storage=temp_storage,
+    )
 
     use_real_bridge = (not synthetic_dev) and (not manifest.metadata_only) and device_profile.can_compile_weights
     bridge_ctx = (
@@ -339,17 +397,18 @@ def run_avishkar_pipeline(
             model_profile=model_profile,
             profile_artifact_path=profile_path,
             execution_tier=hf_bridge.execution_tier if hf_bridge is not None else "synthetic_dev",
+            temp_storage=temp_storage,
         )
 
         if scan_only or not device_profile.can_compile_weights:
             return run_result
 
-        # --- Subsystem 5 & 6: Zero-Leak Double-Buffered Streaming + Two-Stage Compiler ---
+        # --- Subsystem 5 & 6: Zero-Leak Double-Buffered Streaming + Stage 0/1/2 Compiler ---
         memory_pool = DoubleBufferPool(device_profile, enforce_budget=True)
         resolved_export_dir = (
             Path(export_dir)
             if export_dir is not None
-            else (config.artifacts_dir / "compiled_export")
+            else (temp_storage.staging_dir / "compiled_export")
         )
 
         effective_update_cfg = (
@@ -368,6 +427,17 @@ def run_avishkar_pipeline(
             else TargetValueSolveConfig(steps=12, batch_size=4, target_loss=0.35)
         )
 
+        effective_prune_cfg = (
+            language_pruning_config
+            if language_pruning_config is not None
+            else LanguagePruningConfig(
+                enabled=config.enable_language_pruning,
+                protected_languages=config.protected_languages,
+                other_language_retention=config.other_language_retention,
+                max_ppl_ratio=config.language_prune_max_ppl_ratio,
+            )
+        )
+
         with LayerStreamer(manifest, model_profile, memory_pool) as streamer:
             pipeline = TwoStageCompilerPipeline(
                 config=config,
@@ -379,6 +449,7 @@ def run_avishkar_pipeline(
                     synthetic_dev=synthetic_dev,
                     update_config=effective_update_cfg,
                     target_solve_config=effective_solve_cfg,
+                    language_pruning_config=effective_prune_cfg,
                 ),
                 hf_bridge=hf_bridge,
             )
@@ -408,11 +479,18 @@ def run_avishkar_pipeline(
 
             # --- Verification Gate (Anti-Parrot Multi-Hop + Multi-Sample Real PPL + Micro-Polish) ---
             if hf_bridge is not None:
+                gen_max_tokens, gen_rep_penalty = resolve_generation_params(
+                    profile=model_profile,
+                    config=config,
+                    thinking_max_new_tokens_override=thinking_max_new_tokens,
+                    thinking_repetition_penalty_override=thinking_repetition_penalty,
+                )
                 live_responder = _build_real_hf_responder(
                     hf_bridge,
                     streamer,
                     model_profile,
-                    max_new_tokens=96,
+                    max_new_tokens=gen_max_tokens,
+                    repetition_penalty=gen_rep_penalty,
                 )
             else:
                 live_responder = _build_synthetic_dev_responder(streamer, model_profile)
@@ -498,6 +576,8 @@ def run_avishkar_pipeline(
                 rollback_fn=pipeline.rollback_all,
                 upload_fn=_perform_export_and_upload,
             )
+            if compile_report.stage0 is not None:
+                hooks.record_progress("stage0", 1, 1, compile_report.stage0.summary_line())
             hooks.record_progress("compile", 2, 2, compile_report.stage2.summary_line())
             hooks.record_progress("verify", 1, 1, verification_report.summary_line())
 
@@ -563,7 +643,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--export-dir",
         default=None,
-        help="Target directory for sharded safetensors export bundle",
+        help="Target directory for sharded safetensors export bundle (default: resolved temp staging dir)",
     )
     parser.add_argument(
         "--mode",
@@ -585,6 +665,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Per-tensor Frobenius norm cap (kept safely under VerificationGate drift ceiling)",
     )
     parser.add_argument(
+        "--disable-language-pruning",
+        action="store_true",
+        help="Disable Stage 0 Protected Language Pruning regardless of .env",
+    )
+    parser.add_argument(
+        "--other-language-retention",
+        type=float,
+        default=None,
+        help="Override OTHER_LANGUAGE_RETENTION for Stage 0 (default from .env: 0.01)",
+    )
+    parser.add_argument(
+        "--language-prune-max-ppl-ratio",
+        type=float,
+        default=None,
+        help="Override LANGUAGE_PRUNE_MAX_PPL_RATIO rollback threshold (default from .env: 1.05)",
+    )
+    parser.add_argument(
+        "--thinking-max-new-tokens",
+        type=int,
+        default=None,
+        help="Override minimum token budget for Thinking models (enforced >= 512)",
+    )
+    parser.add_argument(
+        "--thinking-repetition-penalty",
+        type=float,
+        default=None,
+        help="Override repetition penalty for Thinking models (default from .env: 1.08)",
+    )
+    parser.add_argument(
         "--json-summary",
         action="store_true",
         help="Print final sanitized JSON orchestration summary to stdout",
@@ -594,6 +703,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
+    base_cfg = load_config(env_file=args.env_file)
     update_cfg = (
         WeightUpdateConfig(mode=args.mode)
         if args.synthetic_dev
@@ -609,6 +719,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         macro_batch_size=args.macro_batch_size,
         target_loss=args.target_loss,
     )
+    prune_cfg = LanguagePruningConfig(
+        enabled=(False if args.disable_language_pruning else base_cfg.enable_language_pruning),
+        protected_languages=base_cfg.protected_languages,
+        other_language_retention=(
+            args.other_language_retention
+            if args.other_language_retention is not None
+            else base_cfg.other_language_retention
+        ),
+        max_ppl_ratio=(
+            args.language_prune_max_ppl_ratio
+            if args.language_prune_max_ppl_ratio is not None
+            else base_cfg.language_prune_max_ppl_ratio
+        ),
+    )
     result = run_avishkar_pipeline(
         env_file=args.env_file,
         scan_only=args.scan_only,
@@ -623,6 +747,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_finetune_records=args.max_finetune,
         update_config=update_cfg,
         target_solve_config=solve_cfg,
+        language_pruning_config=prune_cfg,
+        thinking_max_new_tokens=args.thinking_max_new_tokens,
+        thinking_repetition_penalty=args.thinking_repetition_penalty,
     )
     if args.json_summary:
         print(json.dumps(result.to_dict(), indent=2))
