@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import math
 import re
 from typing import Any, Callable, Mapping, Sequence
+import unicodedata
 
 from compiler.stage_pipeline import TwoStageCompilerPipeline
 from compiler.weight_compiler import MicroPolishResult
@@ -216,10 +217,37 @@ class VerificationReport:
         )
 
 
+def _extract_unicode_words(text: str) -> list[str]:
+    """Extract Unicode words preserving Indic/Devanagari combining marks (Mn/Mc/Me)."""
+    normalized = unicodedata.normalize("NFC", text)
+    words: list[str] = []
+    buf: list[str] = []
+    for ch in normalized:
+        cat = unicodedata.category(ch)
+        if not cat:
+            if buf:
+                words.append("".join(buf))
+                buf = []
+            continue
+        lead = cat[0]
+        if lead in ("L", "N"):
+            buf.append(ch)
+        elif lead == "M":
+            if buf:
+                buf.append(ch)
+        else:
+            if buf:
+                words.append("".join(buf))
+                buf = []
+    if buf:
+        words.append("".join(buf))
+    return words
+
+
 def _content_words(text: str) -> list[str]:
     return [
         w.lower()
-        for w in TOKEN_WORD_RE.findall(text)
+        for w in _extract_unicode_words(text)
         if len(w) >= 3 and w.lower() not in STOPWORDS
     ]
 
@@ -266,7 +294,7 @@ def compute_parrot_ratio(prompt: str, response: str) -> float:
 
 def compute_repetition_ratio(response: str) -> float:
     """Detect degenerate repetition loops (e.g., repeating phrases or words)."""
-    words = [w.lower() for w in TOKEN_WORD_RE.findall(response)]
+    words = [w.lower() for w in _extract_unicode_words(response)]
     if len(words) < 6:
         return 0.0
 
@@ -422,8 +450,16 @@ def audit_weight_locality(
     thresholds: VerificationThresholds,
     expected_untouched_experts: Mapping[int, Sequence[int]] | None = None,
     perplexity_fn: Callable[[LayerStreamer], tuple[float, float]] | None = None,
+    reference_weights: Mapping[str, Any] | None = None,
 ) -> LocalityAudit:
-    """Audit finite tensors, relative Frobenius weight drift, MoE preservation, and perplexity."""
+    """Audit finite tensors, relative Frobenius weight drift, MoE preservation, and perplexity.
+
+    When `reference_weights` is provided (e.g., post-Stage-0 pruned tensors),
+    Stage 1/2 locality drift for any tensor present in `reference_weights` is
+    measured against `reference_weights[name]` instead of the unpruned disk
+    shard, while still strictly verifying finite values, exact shape, and exact
+    dtype on every dirty tensor.
+    """
     dirty_names = streamer.store.dirty_tensor_names
     notes: list[str] = []
     finite_ok = True
@@ -437,7 +473,7 @@ def audit_weight_locality(
         torch = None
         has_torch = False
 
-    # Inspect every modified tensor in overlay vs its original base shard on disk
+    # Inspect every modified tensor in overlay vs its reference (post-Stage-0 or base shard)
     for name in dirty_names:
         updated_t, from_ov = streamer.store.read_tensor(name)
         if not from_ov:
@@ -448,16 +484,41 @@ def audit_weight_locality(
                 notes.append(f"Non-finite values detected in modified tensor '{name}'.")
                 continue
 
-            shard_name = streamer.manifest.tensor_to_shard.get(name)
-            if shard_name is not None:
-                handle = streamer.store._open_shard(shard_name)
-                base_t = handle.get_tensor(name)
-                if isinstance(base_t, torch.Tensor):
-                    b_f32 = base_t.to(dtype=torch.float32)
-                    u_f32 = updated_t.to(device=b_f32.device, dtype=torch.float32)
-                    b_norm = float(torch.linalg.norm(b_f32).item()) or 1.0
-                    d_norm = float(torch.linalg.norm(u_f32 - b_f32).item())
-                    drifts.append(d_norm / b_norm)
+            ref_t: Any = None
+            if reference_weights is not None and name in reference_weights:
+                candidate_ref = reference_weights[name]
+                if isinstance(candidate_ref, torch.Tensor):
+                    ref_t = candidate_ref
+
+            if ref_t is None:
+                shard_name = streamer.manifest.tensor_to_shard.get(name)
+                if shard_name is not None:
+                    handle = streamer.store._open_shard(shard_name)
+                    base_t = handle.get_tensor(name)
+                    if isinstance(base_t, torch.Tensor):
+                        ref_t = base_t
+
+            if isinstance(ref_t, torch.Tensor):
+                if tuple(updated_t.shape) != tuple(ref_t.shape):
+                    finite_ok = False
+                    notes.append(
+                        f"Shape mismatch detected in modified tensor '{name}': "
+                        f"expected {tuple(ref_t.shape)}, got {tuple(updated_t.shape)}."
+                    )
+                    continue
+                if updated_t.dtype != ref_t.dtype:
+                    finite_ok = False
+                    notes.append(
+                        f"Dtype mismatch detected in modified tensor '{name}': "
+                        f"expected {ref_t.dtype}, got {updated_t.dtype}."
+                    )
+                    continue
+
+                b_f32 = ref_t.detach().to(device="cpu", dtype=torch.float32)
+                u_f32 = updated_t.detach().to(device="cpu", dtype=torch.float32)
+                b_norm = float(torch.linalg.norm(b_f32).item()) or 1.0
+                d_norm = float(torch.linalg.norm(u_f32 - b_f32).item())
+                drifts.append(d_norm / b_norm)
 
     max_drift = max(drifts) if drifts else 0.0
     mean_drift = (sum(drifts) / float(len(drifts))) if drifts else 0.0
@@ -466,7 +527,7 @@ def audit_weight_locality(
             f"Max relative weight drift {max_drift:.4f} exceeds limit {thresholds.max_weight_drift_ratio:.4f}."
         )
 
-    # Check untouched MoE experts remain 100% clean (never entered overlay)
+    # Check untouched MoE experts remain 100% preserved across Stage 1/2
     untouched_ok = True
     if profile.topology.moe.is_moe and expected_untouched_experts:
         dirty_set = set(dirty_names)
@@ -476,7 +537,30 @@ def audit_weight_locality(
             spec = profile.topology.layers[layer_idx]
             for eid in eids:
                 for param_name in spec.expert_params.get(eid, ()):
-                    if param_name in dirty_set:
+                    if param_name not in dirty_set:
+                        continue
+                    preserved_post_stage0 = False
+                    if (
+                        has_torch
+                        and reference_weights is not None
+                        and param_name in reference_weights
+                        and isinstance(reference_weights[param_name], torch.Tensor)
+                    ):
+                        cur_t, _ = streamer.store.read_tensor(param_name)
+                        ref_t = reference_weights[param_name]
+                        if (
+                            isinstance(cur_t, torch.Tensor)
+                            and tuple(cur_t.shape) == tuple(ref_t.shape)
+                            and cur_t.dtype == ref_t.dtype
+                            and bool(
+                                torch.equal(
+                                    cur_t.detach().to(device="cpu"),
+                                    ref_t.detach().to(device="cpu"),
+                                )
+                            )
+                        ):
+                            preserved_post_stage0 = True
+                    if not preserved_post_stage0:
                         untouched_ok = False
                         notes.append(
                             f"Untouched MoE expert {eid} on layer {layer_idx} was unexpectedly modified ({param_name})."
@@ -591,6 +675,7 @@ class AntiParrotVerificationGate:
         responder: Callable[[VerificationCase], str],
         expected_untouched_experts: Mapping[int, Sequence[int]] | None = None,
         perplexity_fn: Callable[[LayerStreamer], tuple[float, float]] | None = None,
+        reference_weights: Mapping[str, Any] | None = None,
     ) -> VerificationReport:
         """Run all probes + weight locality audit and emit a strict VerificationReport."""
         if not cases:
@@ -633,6 +718,7 @@ class AntiParrotVerificationGate:
             thresholds=self.thresholds,
             expected_untouched_experts=expected_untouched_experts,
             perplexity_fn=perplexity_fn,
+            reference_weights=reference_weights,
         )
         combined_locality = min(locality_audit.locality_score, case_locality_score)
 
@@ -708,14 +794,21 @@ class AntiParrotVerificationGate:
         perplexity_fn: Callable[[LayerStreamer], tuple[float, float]] | None = None,
         polish_token_ids: Sequence[int] | None = None,
         auto_rollback_on_fail: bool = False,
+        reference_weights: Mapping[str, Any] | None = None,
     ) -> VerificationReport:
         """Verify compiled weights; if weak reasoning is found, micro-polish 1 layer & re-verify."""
+        effective_ref = (
+            reference_weights
+            if reference_weights is not None
+            else getattr(pipeline, "stage0_reference_weights", None)
+        )
         report = self.evaluate(
             streamer=pipeline.streamer,
             cases=cases,
             responder=responder,
             expected_untouched_experts=expected_untouched_experts,
             perplexity_fn=perplexity_fn,
+            reference_weights=effective_ref,
         )
 
         if not report.passed and report.recommended_micro_polish_layers:
@@ -733,6 +826,7 @@ class AntiParrotVerificationGate:
                 responder=responder,
                 expected_untouched_experts=expected_untouched_experts,
                 perplexity_fn=perplexity_fn,
+                reference_weights=effective_ref,
             )
             rechecked.micro_polish_applied.extend(polish_results)
             report = rechecked

@@ -53,6 +53,15 @@ class RenderedConversation:
         }
 
 
+def _common_prefix_len(a: str, b: str) -> int:
+    """Return length of the longest common prefix of strings `a` and `b`."""
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
 def _normalize_messages_for_roles(
     messages: Sequence[Mapping[str, str]],
     supports_system_role: bool,
@@ -215,7 +224,6 @@ def _render_via_python_fallback(
     return "".join(parts)
 
 
-
 DEFAULT_NEUTRAL_SYSTEM_PROMPT = "You are a helpful assistant."
 
 _VENDOR_TEMPLATE_DEFAULT_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -351,6 +359,11 @@ class ChatTemplateEngine:
 
         full_messages = [*context_messages, {"role": "assistant", "content": assistant_payload}]
 
+        context_only_text, _ = self.render_messages(
+            context_messages,
+            add_generation_prompt=False,
+            enable_thinking=thinking_applied,
+        )
         prompt_text, backend = self.render_messages(
             context_messages,
             add_generation_prompt=True,
@@ -362,11 +375,29 @@ class ChatTemplateEngine:
             enable_thinking=thinking_applied,
         )
 
-        # Compute exact, non-overlapping spans inside full_text
-        payload_start = full_text.find(assistant_payload)
+        # Compute exact assistant turn boundary strictly after system + user turns
+        context_boundary = _common_prefix_len(context_only_text, full_text)
+
+        prompt_prefix = prompt_text
+        if thinking_applied and open_tag:
+            stripped_prompt = prompt_prefix.rstrip()
+            if (
+                stripped_prompt.endswith(open_tag)
+                and (len(stripped_prompt) - len(open_tag)) >= context_boundary
+            ):
+                prompt_prefix = stripped_prompt[: -len(open_tag)]
+
+        turn_boundary = max(
+            context_boundary,
+            _common_prefix_len(prompt_prefix, full_text),
+        )
+
+        # Search strictly at/after assistant turn boundary so system/user text is never matched
+        payload_start = full_text.find(assistant_payload, turn_boundary)
+        if payload_start < 0 and context_boundary < turn_boundary:
+            payload_start = full_text.rfind(assistant_payload, context_boundary)
         if payload_start < 0:
-            # Fallback boundary from prompt prefix length
-            payload_start = min(len(prompt_text), len(full_text))
+            payload_start = min(turn_boundary, len(full_text))
 
         context_span = (0, payload_start)
 
@@ -380,14 +411,33 @@ class ChatTemplateEngine:
                 a_start = full_text.find(assistant_clean, t_end)
                 if a_start < 0:
                     a_start = t_end
-                assistant_span = (a_start, a_start + len(assistant_clean))
+                assistant_span = (a_start, min(len(full_text), a_start + len(assistant_clean)))
             else:
-                assistant_span = (payload_start, len(full_text))
+                o_start = full_text.find(open_tag, payload_start)
+                c_start = (
+                    full_text.find(close_tag, o_start + len(open_tag))
+                    if o_start >= 0
+                    else -1
+                )
+                if o_start >= 0 and c_start >= 0:
+                    t_end = c_start + len(close_tag)
+                    thinking_span = (o_start, t_end)
+                    a_start = full_text.find(assistant_clean, t_end)
+                    if a_start < 0:
+                        a_start = t_end
+                    assistant_span = (
+                        a_start,
+                        min(len(full_text), a_start + len(assistant_clean)),
+                    )
+                else:
+                    assistant_span = (payload_start, len(full_text))
         else:
             a_start = full_text.find(assistant_clean, payload_start)
+            if a_start < 0 and context_boundary < payload_start:
+                a_start = full_text.rfind(assistant_clean, context_boundary)
             if a_start < 0:
                 a_start = payload_start
-            assistant_span = (a_start, a_start + len(assistant_clean))
+            assistant_span = (a_start, min(len(full_text), a_start + len(assistant_clean)))
 
         return RenderedConversation(
             full_text=full_text,

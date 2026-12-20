@@ -155,6 +155,7 @@ class TwoStageCompilationReport:
     final_resident_bytes: int = 0
     used_real_activations: bool = False
     stage0: Stage0PruningReport | None = None
+    stage0_reference_weights: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -383,6 +384,7 @@ class TwoStageCompilerPipeline:
         }
         self._last_moe_trace: MoERoutingTrace | None = None
         self._running_diag_c0: dict[str, Any] = {}
+        self.stage0_reference_weights: dict[str, Any] = {}
 
     def _merge_moe_trace(self, new_trace: MoERoutingTrace) -> None:
         """Merge active/untouched MoE experts across streaming macro-batches safely."""
@@ -472,6 +474,7 @@ class TwoStageCompilerPipeline:
         perplexity_override_fn: Callable[[int | None], float] | None = None,
     ) -> Stage0PruningReport:
         """Stage 0: Two-tier Protected Language Pruning right after model load (before Stage 1)."""
+        self.stage0_reference_weights.clear()
         if not self.use_real_activations or self.hf_bridge is None:
             return Stage0PruningReport(
                 executed=False,
@@ -487,8 +490,15 @@ class TwoStageCompilerPipeline:
             hf_bridge=self.hf_bridge,
             perplexity_override_fn=perplexity_override_fn,
         )
+        # Snapshot ONLY Stage-0-modified overlay tensors as detached CPU clones
+        # to serve as the Stage 1/2 Trust-Region and Verification Gate anchor.
         for t_name in report.tensors_modified:
             self._stage_modified_history["stage0_language_pruning"].add(t_name)
+            tensor_val, from_ov = self.streamer.store.read_tensor(t_name)
+            if from_ov and hasattr(tensor_val, "detach"):
+                self.stage0_reference_weights[t_name] = (
+                    tensor_val.detach().to(device="cpu").clone()
+                )
         return report
 
     def _compile_band_real_memit(
@@ -576,7 +586,10 @@ class TwoStageCompilerPipeline:
                 dirty_set = set(self.streamer.store.dirty_tensor_names)
                 base_weights: dict[str, Any] = {}
                 for p_name, cur_w in param_weights.items():
-                    if p_name not in dirty_set:
+                    if p_name in self.stage0_reference_weights:
+                        # Anchor Stage 1/2 trust-region on post-Stage-0 pruned weights
+                        base_weights[p_name] = self.stage0_reference_weights[p_name]
+                    elif p_name not in dirty_set:
                         base_weights[p_name] = cur_w
                     else:
                         shard_name = self.streamer.store._tensor_to_shard.get(p_name)
@@ -600,6 +613,7 @@ class TwoStageCompilerPipeline:
                     max_relative_delta=self.pipeline_config.update_config.max_relative_delta,
                     running_diag_c0=self._running_diag_c0,
                     base_weights=base_weights,
+                    reference_weights=self.stage0_reference_weights or None,
                 )
 
                 updates_to_commit: dict[str, Any] = {}
@@ -1061,6 +1075,8 @@ class TwoStageCompilerPipeline:
         removed = self.streamer.store.clear_overlay(names)
         if stage_name in self._stage_modified_history:
             self._stage_modified_history[stage_name].clear()
+        if stage_name == "stage0_language_pruning":
+            self.stage0_reference_weights.clear()
         if self.hf_bridge is not None:
             if hasattr(self.hf_bridge, "sync_overlay_weights"):
                 self.hf_bridge.sync_overlay_weights(self.streamer.store)
@@ -1075,6 +1091,7 @@ class TwoStageCompilerPipeline:
         for bucket in self._stage_modified_history.values():
             bucket.clear()
         self._running_diag_c0.clear()
+        self.stage0_reference_weights.clear()
         if self.hf_bridge is not None:
             self.hf_bridge.restore_base_weights()
         return removed
@@ -1107,6 +1124,7 @@ class TwoStageCompilerPipeline:
             stage0=stage0_report,
             stage1=stage1_report,
             stage2=stage2_report,
+            stage0_reference_weights=dict(self.stage0_reference_weights),
             all_modified_tensors=all_modified,
             peak_resident_bytes=self.streamer.memory_pool.stats.peak_resident_bytes,
             final_resident_bytes=self.streamer.memory_pool.stats.current_resident_bytes,

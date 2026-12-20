@@ -795,6 +795,7 @@ class TargetValueSolver:
         max_relative_delta: float = 0.10,
         running_diag_c0: dict[str, Any] | None = None,
         base_weights: Mapping[str, Any] | None = None,
+        reference_weights: Mapping[str, Any] | None = None,
     ) -> tuple[list[SolvedLayerParam], list[str]]:
         """Phase 2: Sweep ALL `band_samples` once (`no_grad`, skipping `lm_head`) and solve ΔW.
 
@@ -803,6 +804,11 @@ class TargetValueSolver:
         router-aligned sparse MoE experts (`experts.<e>.down_proj`/`w2`) across
         ALL samples. Updates `running_diag_c0` in-place to protect prior
         streaming macro-batches in O(1) RAM.
+
+        Trust-region anchoring prefers `reference_weights[p_name]` (post-Stage-0
+        pruned tensor) over `base_weights[p_name]` so Stage 1/2 edits remain
+        strictly bounded around post-Stage-0 pruned weights without pulling them
+        back toward unpruned disk shards.
         """
         torch = self.torch
         if not band_samples or not param_weights:
@@ -1173,24 +1179,29 @@ class TargetValueSolver:
 
                 candidate_w = w_f32 + delta_w
 
-                # Cumulative Frobenius trust-region projection relative to unmodified base weight W_0:
-                # prevents multi-macro-batch or Stage1+Stage2 drift from ever exceeding max_relative_delta.
-                if base_weights is not None and p_name in base_weights:
-                    base_raw = base_weights[p_name]
-                    if isinstance(base_raw, torch.Tensor):
-                        base_f32 = base_raw.detach().to("cpu", dtype=torch.float32)
-                        base_norm = float(torch.linalg.norm(base_f32).item()) or 1.0
-                        cum_delta = candidate_w - base_f32
-                        cum_norm = float(torch.linalg.norm(cum_delta).item())
-                        cum_rel = cum_norm / base_norm
-                        safe_cap = max_relative_delta * 0.995
-                        if cum_rel > safe_cap and cum_norm > 0.0:
-                            cum_delta.mul_((safe_cap * base_norm) / cum_norm)
-                            candidate_w = base_f32 + cum_delta
-                            rel_delta = safe_cap
-                            clipped = True
-                        else:
-                            rel_delta = cum_rel
+                # Cumulative Frobenius trust-region projection relative to the Stage-1/2 anchor weight:
+                # uses post-Stage-0 reference weight when Stage 0 pruned `p_name`, otherwise base weight W_0.
+                # Keeps Stage 1 + Stage 2 cumulative drift <= max_relative_delta without undoing Stage 0 pruning.
+                anchor_raw: Any = None
+                if reference_weights is not None and p_name in reference_weights:
+                    anchor_raw = reference_weights[p_name]
+                elif base_weights is not None and p_name in base_weights:
+                    anchor_raw = base_weights[p_name]
+
+                if isinstance(anchor_raw, torch.Tensor) and tuple(anchor_raw.shape) == tuple(candidate_w.shape):
+                    anchor_f32 = anchor_raw.detach().to("cpu", dtype=torch.float32)
+                    anchor_norm = float(torch.linalg.norm(anchor_f32).item()) or 1.0
+                    cum_delta = candidate_w - anchor_f32
+                    cum_norm = float(torch.linalg.norm(cum_delta).item())
+                    cum_rel = cum_norm / anchor_norm
+                    safe_cap = max_relative_delta * 0.995
+                    if cum_rel > safe_cap and cum_norm > 0.0:
+                        cum_delta.mul_((safe_cap * anchor_norm) / cum_norm)
+                        candidate_w = anchor_f32 + cum_delta
+                        rel_delta = safe_cap
+                        clipped = True
+                    else:
+                        rel_delta = cum_rel
 
                 updated_w = candidate_w.to(dtype=orig_w.dtype)
                 if not bool(torch.isfinite(updated_w).all().item()):

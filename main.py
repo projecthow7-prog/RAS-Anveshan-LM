@@ -524,6 +524,7 @@ def run_avishkar_pipeline(
                     else VerificationThresholds()
                 ),
             )
+            stage0_ref_weights = compile_report.stage0_reference_weights or None
             verification_report = gate.verify_and_polish(
                 pipeline=pipeline,
                 cases=cases,
@@ -531,6 +532,7 @@ def run_avishkar_pipeline(
                 expected_untouched_experts=untouched_map,
                 perplexity_fn=perplexity_fn,
                 auto_rollback_on_fail=False,
+                reference_weights=stage0_ref_weights,
             )
             run_result.verification_report = verification_report
 
@@ -572,6 +574,7 @@ def run_avishkar_pipeline(
                     responder=eval_responder,
                     expected_untouched_experts=untouched_map,
                     perplexity_fn=perplexity_fn,
+                    reference_weights=pipeline.stage0_reference_weights or None,
                 ),
                 rollback_fn=pipeline.rollback_all,
                 upload_fn=_perform_export_and_upload,
@@ -750,6 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         language_pruning_config=prune_cfg,
         thinking_max_new_tokens=args.thinking_max_new_tokens,
         thinking_repetition_penalty=args.thinking_repetition_penalty,
+        cli_output=(sys.stderr if args.json_summary else None),
+        display_profile=(not args.json_summary),
     )
     if args.json_summary:
         print(json.dumps(result.to_dict(), indent=2))
