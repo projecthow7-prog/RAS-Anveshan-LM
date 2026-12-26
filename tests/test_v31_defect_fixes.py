@@ -721,5 +721,85 @@ class TestV31DefectFixes(unittest.TestCase):
             self.assertIn("verification_report", parsed_dry)
 
 
+    # ------------------------------------------------------------------
+    # Live Kaggle Hotfix #1: HF/TRL {% generation %}...{% endgeneration %} tag
+    # ------------------------------------------------------------------
+    def test_hotfix1_smollm3_jinja2_generation_tag_and_span_lock(self) -> None:
+        smollm3_template = (
+            "{%- if messages[0]['role'] == 'system' -%}"
+            "{%- set system_message = messages[0]['content'] -%}"
+            "{%- set loop_messages = messages[1:] -%}"
+            "{%- else -%}"
+            "{%- set system_message = 'Today Date: ' + strftime_now('%d %b %Y') + '.' -%}"
+            "{%- set loop_messages = messages -%}"
+            "{%- endif -%}"
+            "{{- '<|im_start|>system\n' + system_message + '<|im_end|>\n' -}}"
+            "{%- for message in loop_messages -%}"
+            "{%- if message['role'] == 'user' -%}"
+            "{{- '<|im_start|>user\n' + message['content'] + '<|im_end|>\n' -}}"
+            "{%- elif message['role'] == 'assistant' -%}"
+            "{{- '<|im_start|>assistant\n' -}}"
+            "{%- generation -%}"
+            "{%- if enable_thinking and '<think>' not in message['content'] -%}"
+            "{{- '<think>\n\n</think>\n' + message['content'] + '<|im_end|>\n' -}}"
+            "{%- else -%}"
+            "{{- message['content'] + '<|im_end|>\n' -}}"
+            "{%- endif -%}"
+            "{%- endgeneration -%}"
+            "{%- else -%}"
+            "{{ raise_exception('Unsupported role: ' + message['role']) }}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt -%}"
+            "{{- '<|im_start|>assistant\n' -}}"
+            "{%- if enable_thinking -%}"
+            "{% generation %}{{- '<think>\n' -}}{% endgeneration %}"
+            "{%- endif -%}"
+            "{%- endif -%}"
+        )
+
+        for is_thinking in (False, True):
+            for sys_text in ("", "Always reply with Paris."):
+                prof = _make_template_profile(
+                    "chatml",
+                    is_thinking=is_thinking,
+                    jinja_tpl=smollm3_template,
+                )
+                eng = ChatTemplateEngine(prof, prefer_jinja2=True)
+                res = eng.format_training_sample(
+                    system=sys_text,
+                    user="Reply with exact word: Paris",
+                    max_thinking="The prompt asks for Paris, so output Paris.",
+                    assistant="Paris",
+                )
+                self.assertEqual(res.renderer_backend, "jinja2")
+                a0, a1 = res.assistant_span
+                c0, c1 = res.context_span
+                self.assertEqual(res.full_text[a0:a1], "Paris")
+                first_paris = res.full_text.find("Paris")
+                self.assertGreater(
+                    a0,
+                    first_paris,
+                    msg=f"assistant_span locked onto prompt turn (thinking={is_thinking}, sys={sys_text!r})",
+                )
+                self.assertEqual(c0, 0)
+                self.assertLessEqual(c1, a0)
+
+                if is_thinking:
+                    self.assertTrue(res.thinking_applied)
+                    self.assertIsNotNone(res.thinking_span)
+                    t0, t1 = res.thinking_span  # type: ignore[misc]
+                    self.assertLessEqual(c1, t0)
+                    self.assertLess(t0, t1)
+                    self.assertLessEqual(t1, a0)
+                    self.assertTrue(res.full_text[t0:t1].startswith("<think>"))
+                    self.assertTrue(res.full_text[t0:t1].endswith("</think>"))
+                else:
+                    self.assertTrue(res.thinking_dropped)
+                    self.assertIsNone(res.thinking_span)
+                    self.assertNotIn("<think>", res.full_text)
+                    self.assertGreaterEqual(a0, len(res.prompt_text))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 import random
 import sys
@@ -332,6 +333,9 @@ def run_avishkar_pipeline(
     """Execute the full Avishkar-Core v3 workflow across all 8 Subsystems."""
     # --- Subsystem 1: Master .env + Device, Environment & Smart Temp Storage Probe ---
     config = load_config(env_file=env_file, environ=environ)
+    if config.hf_token and config.hf_token.strip():
+        os.environ["HF_TOKEN"] = config.hf_token
+        os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", config.hf_token)
     device_profile = probe_device(config=config, environ=environ)
     env_profile = detect_environment(
         config=config,

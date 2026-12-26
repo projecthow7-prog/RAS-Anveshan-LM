@@ -104,9 +104,19 @@ def _render_via_jinja2(
 ) -> str | None:
     """Attempt sandboxed Jinja2 rendering; returns None if jinja2 is not installed."""
     try:
+        from jinja2 import ext as jinja2_ext  # type: ignore[import-not-found]
         from jinja2.sandbox import ImmutableSandboxedEnvironment  # type: ignore[import-not-found]
     except ImportError:
         return None
+
+    class _HFGenerationTagExtension(jinja2_ext.Extension):
+        """Passthrough extension for HF/TRL `{% generation %}...{% endgeneration %}` blocks."""
+
+        tags = {"generation"}
+
+        def parse(self, parser: Any) -> Any:
+            next(parser.stream)
+            return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
     def _raise_exception(message: str) -> None:
         raise TemplateRenderError(f"Template error: {message}")
@@ -114,9 +124,13 @@ def _render_via_jinja2(
     def _strftime_now(fmt: str) -> str:
         return datetime.now(timezone.utc).strftime(fmt)
 
-    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
-    env.globals["raise_exception"] = _raise_exception
-    env.globals["strftime_now"] = _strftime_now
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=[_HFGenerationTagExtension, "jinja2.ext.loopcontrols"],
+    )
+    env.globals.setdefault("raise_exception", _raise_exception)
+    env.globals.setdefault("strftime_now", _strftime_now)
 
     try:
         compiled = env.from_string(template_str)
