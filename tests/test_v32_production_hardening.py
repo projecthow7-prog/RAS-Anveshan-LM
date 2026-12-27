@@ -34,10 +34,12 @@ from compiler.stage_pipeline import (
     TwoStageCompilerPipeline,
     _build_finetune_training_items,
 )
+import compiler.target_value_solver as tvs_mod
 from compiler.target_value_solver import (
     SequenceTrainingItem,
     TargetValueSolveConfig,
     TargetValueSolver,
+    _module_device,
 )
 from compiler.verification_gate import (
     VerificationThresholds,
@@ -630,6 +632,432 @@ class TestV32ProductionHardening(unittest.TestCase):
             for k, ref_t in ref_overlay.items():
                 diff = float((final_loaded.overlay_weights[k].cpu() - ref_t).abs().max().item())
                 self.assertLess(diff, 1e-5, f"Mismatch after CLI resume on {k}: {diff}")
+
+
+    def test_hotfix2_multigpu_sharded_cross_device_alignment_and_tied_head(self) -> None:
+        """Verify multi-GPU sharded device alignment across layers, final_norm, masks, and tied lm_head."""
+        # 1. Direct unit checks for _module_device (real params, meta params + real buffer, parameterless fallback)
+        cpu_linear = torch.nn.Linear(8, 8)
+        self.assertEqual(_module_device(cpu_linear, "cpu", torch), torch.device("cpu"))
+
+        class _MetaParamWithCpuBuffer(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.empty(4, 4, device="meta"), requires_grad=False)
+                self.register_buffer("scale", torch.ones(4, device="cpu"))
+
+        self.assertEqual(
+            _module_device(_MetaParamWithCpuBuffer(), "cpu", torch),
+            torch.device("cpu"),
+        )
+        self.assertEqual(
+            _module_device(torch.nn.Identity(), "cuda:1", torch),
+            torch.device("cuda:1"),
+        )
+
+        class _FakeCudaParamModule:
+            def parameters(self):
+                return iter([SimpleNamespace(device=torch.device("cuda:1"))])
+
+            def buffers(self):
+                return iter([])
+
+        self.assertEqual(
+            _module_device(_FakeCudaParamModule(), "cpu", torch),
+            torch.device("cuda:1"),
+        )
+
+        # 2. Multi-device spy sharded model simulating SmolLM3-3B on Kaggle T4 x2:
+        #    embed_tokens + layers[0] + layers[1] on DEV_A ("cuda:0")
+        #    layers[2] + final_norm               on DEV_B ("cuda:1")
+        #    lm_head (tied to embed_tokens)       on DEV_A ("cuda:0")
+        torch.manual_seed(109)
+        DEV_A = torch.device("cuda:0")
+        DEV_B = torch.device("cuda:1")
+        vocab_size = 48
+        hidden_size = 24
+
+        logical_dev_by_ptr: dict[int, torch.device] = {}
+        keep_refs: list[torch.Tensor] = []
+        bool_mask_moves: list[tuple[torch.device, torch.device]] = []
+        layer_invocations: dict[str, int] = {"layer1": 0, "layer2": 0, "final_norm": 0, "lm_head": 0}
+        ce_device_checks: list[tuple[torch.device, torch.device]] = []
+
+        def _tag(t: torch.Tensor, dev_tag: torch.device) -> torch.Tensor:
+            keep_refs.append(t)
+            logical_dev_by_ptr[t.data_ptr()] = dev_tag
+            return t
+
+        def _get_dev(t: Any, fallback: Any = DEV_A) -> Any:
+            if isinstance(t, torch.Tensor):
+                return logical_dev_by_ptr.get(t.data_ptr(), fallback)
+            return fallback
+
+        def _spy_move(obj: Any, target_dev: Any, torch_mod: Any) -> Any:
+            if target_dev is None:
+                return obj
+            if isinstance(obj, torch_mod.Tensor):
+                ptr = obj.data_ptr()
+                src_dev = logical_dev_by_ptr.get(ptr, DEV_A)
+                if ptr in logical_dev_by_ptr and src_dev == target_dev:
+                    return obj
+                out = obj.clone()
+                _tag(out, target_dev)
+                if obj.dtype == torch_mod.bool:
+                    bool_mask_moves.append((src_dev, target_dev))
+                return out
+            if isinstance(obj, tuple):
+                return tuple(_spy_move(x, target_dev, torch_mod) for x in obj)
+            if isinstance(obj, list):
+                return [_spy_move(x, target_dev, torch_mod) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _spy_move(v, target_dev, torch_mod) for k, v in obj.items()}
+            return obj
+
+        class _SpyDecoderLayer(torch.nn.Module):
+            def __init__(self, name: str, expected_dev: torch.device) -> None:
+                super().__init__()
+                self.layer_name = name
+                self.expected_dev = expected_dev
+                self.proj = torch.nn.Linear(hidden_size, hidden_size)
+                self.gate = torch.nn.Linear(hidden_size, hidden_size)
+
+            def forward(
+                self,
+                hidden_states: torch.Tensor,
+                attention_mask: torch.Tensor | None = None,
+                position_ids: torch.Tensor | None = None,
+                cache_position: torch.Tensor | None = None,
+                position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+                use_cache: bool = False,
+            ) -> tuple[torch.Tensor]:
+                assert not use_cache, "use_cache must remain False during suffix solve"
+                assert _get_dev(hidden_states) == self.expected_dev, (
+                    f"{self.layer_name} received hidden_states on {_get_dev(hidden_states)} "
+                    f"instead of {self.expected_dev}"
+                )
+                assert attention_mask is not None
+                assert _get_dev(attention_mask) == self.expected_dev, (
+                    f"{self.layer_name} received attention_mask on {_get_dev(attention_mask)}"
+                )
+                assert position_ids is not None and position_ids.dtype == torch.long
+                assert _get_dev(position_ids) == self.expected_dev, (
+                    f"{self.layer_name} received position_ids on {_get_dev(position_ids)}"
+                )
+                assert cache_position is not None and cache_position.dtype == torch.long
+                assert _get_dev(cache_position) == self.expected_dev, (
+                    f"{self.layer_name} received cache_position on {_get_dev(cache_position)}"
+                )
+                assert position_embeddings is not None and len(position_embeddings) == 2
+                cos, sin = position_embeddings
+                assert cos.dtype == hidden_states.dtype and sin.dtype == hidden_states.dtype
+                assert _get_dev(cos) == self.expected_dev, (
+                    f"{self.layer_name} received cos on {_get_dev(cos)}"
+                )
+                assert _get_dev(sin) == self.expected_dev, (
+                    f"{self.layer_name} received sin on {_get_dev(sin)}"
+                )
+                if self.layer_name in layer_invocations:
+                    layer_invocations[self.layer_name] += 1
+                rot_bias = (cos + sin).unsqueeze(0).expand_as(hidden_states) * 0.05
+                out = hidden_states + 0.1 * torch.tanh(self.proj(hidden_states) + rot_bias)
+                out = out + 0.05 * self.gate(out) * attention_mask.unsqueeze(-1).to(out.dtype)
+                _tag(out, self.expected_dev)
+                return (out,)
+
+        class _SpyFinalNorm(torch.nn.Module):
+            def __init__(self, expected_dev: torch.device) -> None:
+                super().__init__()
+                self.expected_dev = expected_dev
+                self.norm = torch.nn.LayerNorm(hidden_size)
+
+            def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+                assert _get_dev(hidden_states) == self.expected_dev, (
+                    f"final_norm received hidden_states on {_get_dev(hidden_states)} "
+                    f"instead of {self.expected_dev}"
+                )
+                layer_invocations["final_norm"] += 1
+                out = self.norm(hidden_states)
+                _tag(out, self.expected_dev)
+                return out
+
+        class _SpyTiedLMHead(torch.nn.Module):
+            def __init__(self, tied_weight: torch.nn.Parameter, expected_dev: torch.device) -> None:
+                super().__init__()
+                self.expected_dev = expected_dev
+                self.weight = tied_weight
+
+            def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+                assert _get_dev(hidden_states) == self.expected_dev, (
+                    f"lm_head received chunk_h on {_get_dev(hidden_states)} "
+                    f"instead of {self.expected_dev}"
+                )
+                layer_invocations["lm_head"] += 1
+                out = torch.nn.functional.linear(hidden_states, self.weight)
+                _tag(out, self.expected_dev)
+                return out
+
+        class _SpyBaseModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.embed_tokens = torch.nn.Embedding(vocab_size, hidden_size)
+                self.layers = torch.nn.ModuleList([
+                    _SpyDecoderLayer("layer0", DEV_A),
+                    _SpyDecoderLayer("layer1", DEV_A),
+                    _SpyDecoderLayer("layer2", DEV_B),
+                ])
+                self.norm = _SpyFinalNorm(DEV_B)
+
+            def forward(
+                self,
+                input_ids: torch.Tensor,
+                attention_mask: torch.Tensor | None = None,
+                use_cache: bool = False,
+            ) -> SimpleNamespace:
+                bsz_l, seq_l = input_ids.shape
+                if attention_mask is None:
+                    attention_mask = torch.ones((bsz_l, seq_l), dtype=torch.long, device=input_ids.device)
+                _tag(input_ids, DEV_A)
+                _tag(attention_mask, DEV_A)
+                h = _tag(self.embed_tokens(input_ids), DEV_A)
+                pos_ids = _tag(
+                    torch.arange(seq_l, dtype=torch.long, device=input_ids.device)
+                    .unsqueeze(0)
+                    .expand(bsz_l, -1)
+                    .contiguous(),
+                    DEV_A,
+                )
+                cache_pos = _tag(torch.arange(seq_l, dtype=torch.long, device=input_ids.device), DEV_A)
+                angles = torch.arange(seq_l, dtype=torch.float32).unsqueeze(-1) / float(hidden_size)
+                dims = torch.arange(hidden_size, dtype=torch.float32).unsqueeze(0) / float(hidden_size)
+                cos = _tag(torch.cos(angles + dims), DEV_A)
+                sin = _tag(torch.sin(angles + dims), DEV_A)
+
+                kw_a = {
+                    "attention_mask": attention_mask,
+                    "position_ids": pos_ids,
+                    "cache_position": cache_pos,
+                    "position_embeddings": (cos, sin),
+                    "use_cache": False,
+                }
+                h = self.layers[0](h, **kw_a)[0]
+                h = self.layers[1](h, **kw_a)[0]
+
+                # Cross-GPU shard transition: DEV_A -> DEV_B for layer2 + final_norm
+                h = _spy_move(h, DEV_B, torch)
+                kw_b = _spy_move(kw_a, DEV_B, torch)
+                h = self.layers[2](h, **kw_b)[0]
+                h = self.norm(h)
+                return SimpleNamespace(last_hidden_state=h)
+
+        class _SpyShardedCausalLM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = SimpleNamespace(
+                    vocab_size=vocab_size,
+                    use_cache=True,
+                    tie_word_embeddings=True,
+                    final_logit_softcapping=None,
+                    pad_token_id=0,
+                    eos_token_id=1,
+                )
+                self.base_model = _SpyBaseModel()
+                self.lm_head = _SpyTiedLMHead(self.base_model.embed_tokens.weight, DEV_A)
+
+            def get_input_embeddings(self) -> torch.nn.Module:
+                return self.base_model.embed_tokens
+
+            def get_output_embeddings(self) -> torch.nn.Module:
+                return self.lm_head
+
+        spy_model = _SpyShardedCausalLM()
+        spy_model.eval()
+        module_dev_map: dict[int, torch.device] = {
+            id(spy_model.base_model.embed_tokens): DEV_A,
+            id(spy_model.base_model.layers[0]): DEV_A,
+            id(spy_model.base_model.layers[1]): DEV_A,
+            id(spy_model.base_model.layers[2]): DEV_B,
+            id(spy_model.base_model.norm): DEV_B,
+            id(spy_model.lm_head): DEV_A,
+        }
+
+        def _spy_module_device(mod: Any, fallback: Any = "cpu", torch_mod: Any = None) -> Any:
+            if mod is not None and id(mod) in module_dev_map:
+                return module_dev_map[id(mod)]
+            return _module_device(mod, fallback, torch_mod)
+
+        orig_ce = torch.nn.functional.cross_entropy
+
+        def _spy_ce(inp: torch.Tensor, target: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            d_in = _get_dev(inp)
+            d_tgt = _get_dev(target)
+            assert d_in == DEV_A and d_tgt == DEV_A, (
+                f"cross_entropy expected tied lm_head device {DEV_A}, got logits={d_in}, labels={d_tgt}"
+            )
+            ce_device_checks.append((d_in, d_tgt))
+            return orig_ce(inp, target, *args, **kwargs)
+
+        class _SpyBridge:
+            def __init__(self, model: torch.nn.Module) -> None:
+                self.torch = torch
+                self.model = model
+                self.decoder_layers = list(model.base_model.layers)
+                self.model_device = "cpu"
+                self.vocab_size = vocab_size
+                self.execution_tier = "multi_gpu_sharded"
+                self.model_dtype = torch.float32
+
+            def sequential_layer_offload(self):
+                return mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: None)
+
+            def _sanitize_token_ids(self, ids: list[int]) -> list[int]:
+                return [int(x) % vocab_size for x in ids]
+
+            def get_named_module(self, param_name: str) -> tuple[str, Any]:
+                mod_name = param_name.removesuffix(".weight").removesuffix(".bias")
+                return mod_name, dict(self.model.named_modules())[mod_name]
+
+        spy_bridge = _SpyBridge(spy_model)
+        seq = tuple((i * 7 + 3) % (vocab_size - 2) + 2 for i in range(20))
+        batch_rows = [("sharded-0", seq, list(range(6, 19)), list(range(0, 6)))]
+
+        with (
+            mock.patch.object(tvs_mod, "_module_device", side_effect=_spy_module_device),
+            mock.patch.object(tvs_mod, "_tensor_device", side_effect=_get_dev),
+            mock.patch.object(tvs_mod, "_move_to_device", side_effect=_spy_move),
+            mock.patch.object(torch.nn.functional, "cross_entropy", side_effect=_spy_ce),
+            mock.patch.object(TargetValueSolver, "_resolve_input_device", return_value="cpu"),
+        ):
+            solver = TargetValueSolver(
+                spy_bridge,
+                config=TargetValueSolveConfig(
+                    steps=5,
+                    min_steps=5,
+                    lr=0.12,
+                    lm_head_chunk_tokens=16,
+                    grad_checkpoint_seq_len=99999,
+                ),
+            )
+            # 2a. Plain suffix forward across DEV_A -> DEV_B -> tied DEV_A lm_head
+            plain_samples, plain_init, plain_fin, plain_suf, plain_ckpt = solver._solve_prepared_batch(
+                batch_rows=batch_rows,
+                target_layer_index=0,
+                pad_id=0,
+                force_grad_checkpoint=False,
+            )
+            self.assertEqual(len(plain_samples), 1)
+            self.assertTrue(plain_suf)
+            self.assertFalse(plain_ckpt)
+            self.assertLess(plain_fin, plain_init)
+            self.assertIn((DEV_A, DEV_B), bool_mask_moves)
+            self.assertGreater(layer_invocations["layer1"], 0)
+            self.assertGreater(layer_invocations["layer2"], 0)
+            self.assertGreater(layer_invocations["final_norm"], 0)
+            self.assertGreater(layer_invocations["lm_head"], 0)
+            self.assertGreater(len(ce_device_checks), 0)
+
+            # 2b. Forced gradient checkpointing (use_reentrant=False) across DEV_A -> DEV_B -> DEV_A
+            bool_mask_moves.clear()
+            ce_device_checks.clear()
+            ckpt_samples, ckpt_init, ckpt_fin, ckpt_suf, ckpt_used = solver._solve_prepared_batch(
+                batch_rows=batch_rows,
+                target_layer_index=0,
+                pad_id=0,
+                force_grad_checkpoint=True,
+            )
+            self.assertEqual(len(ckpt_samples), 1)
+            self.assertTrue(ckpt_suf)
+            self.assertTrue(ckpt_used)
+            self.assertLess(ckpt_fin, ckpt_init)
+            self.assertIn((DEV_A, DEV_B), bool_mask_moves)
+            self.assertGreater(len(ce_device_checks), 0)
+
+            diff_plain_vs_ckpt = float(
+                (plain_samples[0].target_hidden - ckpt_samples[0].target_hidden).abs().max().item()
+            )
+            self.assertLess(diff_plain_vs_ckpt, 1e-5)
+
+            # 2c. Target layer itself on DEV_B (final layer -> final_norm on DEV_B -> tied lm_head on DEV_A)
+            bool_mask_moves.clear()
+            fin_samples, fin_init, fin_final, fin_suf, _ = solver._solve_prepared_batch(
+                batch_rows=batch_rows,
+                target_layer_index=2,
+                pad_id=0,
+                force_grad_checkpoint=True,
+            )
+            self.assertEqual(len(fin_samples), 1)
+            self.assertTrue(fin_suf)
+            self.assertLess(fin_final, fin_init)
+            self.assertIn((DEV_A, DEV_B), bool_mask_moves)
+
+            # 2d. Single-module solve_for_param across DEV_A -> DEV_B -> DEV_A
+            sfp_sol = solver.solve_for_param(
+                param_name="base_model.layers.0.proj.weight",
+                layer_index=0,
+                token_ids=seq,
+                loss_token_indices=tuple(range(7, 20)),
+            )
+            self.assertIsNotNone(sfp_sol)
+            assert sfp_sol is not None
+            self.assertTrue(sfp_sol.loss_improved)
+
+        # 3. Real end-to-end verification: live cuda:0 + cuda:1 if >=2 GPUs, else real Qwen2ForCausalLM on CPU
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = Path(tmpdir) / "tiny_qwen2_sharded"
+            _create_tiny_qwen2(model_dir, seed=77, num_layers=2)
+            seq_e2e = tuple((i * 5 + 3) % 58 + 2 for i in range(28))
+            e2e_rows = [("e2e-0", seq_e2e, list(range(8, 27)), list(range(0, 8)))]
+
+            if torch.cuda.is_available() and torch.cuda.device_count() >= 2:
+                with HFForwardBridge(model_dir, execution_tier="cpu_resident", model_dtype="fp16") as br_2gpu:
+                    br_2gpu.execution_tier = "multi_gpu_sharded"
+                    br_2gpu.model.model.embed_tokens.to("cuda:0")
+                    br_2gpu.model.model.layers[0].to("cuda:0")
+                    br_2gpu.model.model.layers[1].to("cuda:1")
+                    br_2gpu.model.model.norm.to("cuda:1")
+                    br_2gpu.model.lm_head.to("cuda:0")
+                    solver_2gpu = TargetValueSolver(
+                        br_2gpu,
+                        config=TargetValueSolveConfig(steps=4, min_steps=3, lr=0.1, grad_checkpoint_seq_len=0),
+                    )
+                    s_out, l_init, l_fin, suf_ok, ckpt_ok = solver_2gpu._solve_prepared_batch(
+                        batch_rows=e2e_rows,
+                        target_layer_index=0,
+                        pad_id=0,
+                        force_grad_checkpoint=True,
+                    )
+                    self.assertEqual(len(s_out), 1)
+                    self.assertTrue(suf_ok)
+                    self.assertTrue(ckpt_ok)
+                    self.assertTrue(bool(torch.isfinite(s_out[0].target_hidden).all().item()))
+                    self.assertLess(l_fin, l_init)
+            else:
+                with HFForwardBridge(model_dir, execution_tier="cpu_resident", model_dtype="fp32") as br_cpu:
+                    solver_cpu = TargetValueSolver(
+                        br_cpu,
+                        config=TargetValueSolveConfig(steps=4, min_steps=4, lr=0.1, grad_checkpoint_seq_len=0),
+                    )
+                    s_plain, p_init, p_fin, p_suf, p_ck = solver_cpu._solve_prepared_batch(
+                        batch_rows=e2e_rows,
+                        target_layer_index=0,
+                        pad_id=0,
+                        force_grad_checkpoint=False,
+                    )
+                    s_ckpt, c_init, c_fin, c_suf, c_ck = solver_cpu._solve_prepared_batch(
+                        batch_rows=e2e_rows,
+                        target_layer_index=0,
+                        pad_id=0,
+                        force_grad_checkpoint=True,
+                    )
+                    self.assertEqual(len(s_plain), 1)
+                    self.assertEqual(len(s_ckpt), 1)
+                    self.assertTrue(p_suf and c_suf and p_ck and c_ck)
+                    self.assertLess(p_fin, p_init)
+                    self.assertLess(c_fin, c_init)
+                    self.assertLess(
+                        float((s_plain[0].target_hidden - s_ckpt[0].target_hidden).abs().max().item()),
+                        1e-5,
+                    )
 
 
 if __name__ == "__main__":

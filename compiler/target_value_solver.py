@@ -201,6 +201,78 @@ def _is_cuda_oom_error(exc: BaseException, torch_mod: Any) -> bool:
     return False
 
 
+def _module_device(
+    module: Any,
+    fallback_device: Any = "cpu",
+    torch_mod: Any | None = None,
+) -> Any:
+    """Resolve the active non-meta torch.device for `module`, falling back safely."""
+    if module is not None:
+        if hasattr(module, "parameters") and callable(module.parameters):
+            try:
+                for param in module.parameters():
+                    if (
+                        param is not None
+                        and getattr(param, "device", None) is not None
+                        and param.device.type != "meta"
+                    ):
+                        return param.device
+            except Exception:
+                pass
+        if hasattr(module, "buffers") and callable(module.buffers):
+            try:
+                for buf in module.buffers():
+                    if (
+                        buf is not None
+                        and getattr(buf, "device", None) is not None
+                        and buf.device.type != "meta"
+                    ):
+                        return buf.device
+            except Exception:
+                pass
+        weight = getattr(module, "weight", None)
+        if (
+            weight is not None
+            and getattr(weight, "device", None) is not None
+            and weight.device.type != "meta"
+        ):
+            return weight.device
+    if torch_mod is not None and isinstance(fallback_device, str):
+        return torch_mod.device(fallback_device)
+    return fallback_device
+
+
+def _extract_last_hidden_state(output: Any) -> Any:
+    """Lazily extract `last_hidden_state` from HF/custom outputs without eager indexing."""
+    last_h = getattr(output, "last_hidden_state", None)
+    if last_h is not None:
+        return last_h
+    return output[0]
+
+
+def _tensor_device(tensor: Any, fallback_device: Any = "cpu") -> Any:
+    """Return the active device of `tensor`, falling back safely."""
+    dev = getattr(tensor, "device", None)
+    return dev if dev is not None else fallback_device
+
+
+def _move_to_device(obj: Any, target_device: Any, torch_mod: Any) -> Any:
+    """Recursively move tensors in tuples/lists/dicts to `target_device` (differentiable)."""
+    if target_device is None:
+        return obj
+    if isinstance(obj, torch_mod.Tensor):
+        if obj.device == target_device or str(obj.device) == str(target_device):
+            return obj
+        return obj.to(device=target_device)
+    if isinstance(obj, tuple):
+        return tuple(_move_to_device(x, target_device, torch_mod) for x in obj)
+    if isinstance(obj, list):
+        return [_move_to_device(x, target_device, torch_mod) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_to_device(v, target_device, torch_mod) for k, v in obj.items()}
+    return obj
+
+
 def _cast_preserving_finite(tensor: Any, target_dtype: Any, torch_mod: Any) -> Any:
     """Cast float32 tensor cleanly to target_dtype while guarding against FP16 overflow."""
     if target_dtype == torch_mod.float16:
@@ -256,7 +328,7 @@ def _pad_batch_tensors(
     torch_mod: Any,
     sequences: Sequence[Sequence[int]],
     pad_id: int,
-    device: str,
+    device: Any,
 ) -> tuple[Any, Any]:
     batch_len = len(sequences)
     max_len = max(len(s) for s in sequences)
@@ -380,8 +452,23 @@ class TargetValueSolver:
             return False
         return True
 
-    def _amp_context(self, dev: str) -> Any:
-        if not (dev.startswith("cuda") and self.torch.cuda.is_available()):
+    def _resolve_input_device(self) -> Any:
+        """Resolve the live input-embedding device, honoring CPU offload & sharding."""
+        model = getattr(self.bridge, "model", None)
+        if model is not None and hasattr(model, "get_input_embeddings"):
+            try:
+                emb = model.get_input_embeddings()
+                if emb is not None:
+                    emb_dev = _module_device(emb, None, self.torch)
+                    if emb_dev is not None:
+                        return emb_dev
+            except Exception:
+                pass
+        return getattr(self.bridge, "model_device", "cpu")
+
+    def _amp_context(self, dev: Any) -> Any:
+        dev_str = str(dev)
+        if not (dev_str.startswith("cuda") and self.torch.cuda.is_available()):
             return nullcontext()
         p_dtype = self._model_param_dtype()
         if p_dtype == self.torch.float16:
@@ -390,9 +477,14 @@ class TargetValueSolver:
             return self.torch.amp.autocast(device_type="cuda", dtype=self.torch.bfloat16)
         return nullcontext()
 
-    def _clear_cuda_cache(self, dev: str) -> None:
-        if dev.startswith("cuda") and self.torch.cuda.is_available():
-            self.torch.cuda.empty_cache()
+    def _clear_cuda_cache(self, dev: Any) -> None:
+        if str(dev).startswith("cuda") and self.torch.cuda.is_available():
+            if getattr(self.bridge, "execution_tier", "") == "multi_gpu_sharded":
+                for gpu_idx in range(int(self.torch.cuda.device_count())):
+                    with self.torch.cuda.device(gpu_idx):
+                        self.torch.cuda.empty_cache()
+            else:
+                self.torch.cuda.empty_cache()
 
     @contextmanager
     def _force_no_use_cache(self) -> Iterator[None]:
@@ -440,7 +532,8 @@ class TargetValueSolver:
         loss_token_indices: Sequence[int] | None,
     ) -> Any:
         shift_logits = logits[:, :-1, :].contiguous()
-        shift_labels = input_ids[:, 1:].contiguous()
+        logits_dev = _tensor_device(shift_logits, shift_logits.device)
+        shift_labels = _move_to_device(input_ids[:, 1:], logits_dev, self.torch).contiguous()
 
         if loss_token_indices is not None:
             valid = sorted(
@@ -448,6 +541,7 @@ class TargetValueSolver:
             )
             if valid:
                 idx_t = self.torch.tensor(valid, dtype=self.torch.long, device=shift_logits.device)
+                idx_t = _move_to_device(idx_t, logits_dev, self.torch)
                 shift_logits = shift_logits[:, idx_t, :]
                 shift_labels = shift_labels[:, idx_t]
 
@@ -462,24 +556,35 @@ class TargetValueSolver:
         selected_labels: Any,
         lm_head: Any,
     ) -> float:
+        torch = self.torch
         n_tok = int(selected_labels.shape[0])
         if n_tok <= 0:
             return 0.0
         chunk_tok = self.config.lm_head_chunk_tokens
-        lm_dtype = lm_head.weight.dtype
+        lm_weight = getattr(lm_head, "weight", None)
+        lm_dtype = lm_weight.dtype if isinstance(lm_weight, torch.Tensor) else selected_h.dtype
+        head_dev = _module_device(lm_head, _tensor_device(selected_h, selected_h.device), torch)
         ce_sum = 0.0
         for s in range(0, n_tok, chunk_tok):
             e = min(n_tok, s + chunk_tok)
-            h_in = _cast_preserving_finite(selected_h[s:e], lm_dtype, self.torch)
+            h_in = _move_to_device(
+                _cast_preserving_finite(selected_h[s:e], lm_dtype, torch),
+                head_dev,
+                torch,
+            )
+            labels_c = _move_to_device(selected_labels[s:e], head_dev, torch)
             logits_c = lm_head(h_in)
+            logits_dev = _tensor_device(logits_c, head_dev)
+            if logits_dev != _tensor_device(labels_c, head_dev):
+                labels_c = _move_to_device(labels_c, logits_dev, torch)
             ce_sum += float(
-                self.torch.nn.functional.cross_entropy(
+                torch.nn.functional.cross_entropy(
                     logits_c.float(),
-                    selected_labels[s:e],
+                    labels_c,
                     reduction="sum",
                 ).item()
             )
-            del h_in, logits_c
+            del h_in, labels_c, logits_c
         return ce_sum / float(n_tok)
 
     def _chunked_ce_backward(
@@ -496,30 +601,42 @@ class TargetValueSolver:
             return 0.0
 
         chunk_tok = self.config.lm_head_chunk_tokens
-        lm_dtype = lm_head.weight.dtype
+        lm_weight = getattr(lm_head, "weight", None)
+        lm_dtype = lm_weight.dtype if isinstance(lm_weight, torch.Tensor) else selected_h.dtype
+        sel_dev = _tensor_device(selected_h, selected_h.device)
+        head_dev = _module_device(lm_head, sel_dev, torch)
         grad_h_f32 = torch.empty(selected_h.shape, dtype=torch.float32, device=selected_h.device)
         ce_sum = 0.0
 
         for s in range(0, n_tok, chunk_tok):
             e = min(n_tok, s + chunk_tok)
             h_chunk = (
-                _cast_preserving_finite(selected_h[s:e].detach(), lm_dtype, torch)
+                _move_to_device(
+                    _cast_preserving_finite(selected_h[s:e].detach(), lm_dtype, torch),
+                    head_dev,
+                    torch,
+                )
                 .requires_grad_(True)
             )
+            labels_c = _move_to_device(selected_labels[s:e], head_dev, torch)
             logits_c = lm_head(h_chunk)
+            logits_dev = _tensor_device(logits_c, head_dev)
+            if logits_dev != _tensor_device(labels_c, head_dev):
+                labels_c = _move_to_device(labels_c, logits_dev, torch)
             loss_c = (
                 torch.nn.functional.cross_entropy(
                     logits_c.float(),
-                    selected_labels[s:e],
+                    labels_c,
                     reduction="sum",
                 )
                 / float(n_tok)
             )
             scaled_loss_c = loss_c * float(loss_scale) if loss_scale != 1.0 else loss_c
             scaled_loss_c.backward()
-            grad_h_f32[s:e] = h_chunk.grad.detach().to(dtype=torch.float32)
+            grad_chunk = _move_to_device(h_chunk.grad.detach(), sel_dev, torch)
+            grad_h_f32[s:e] = grad_chunk.to(dtype=torch.float32)
             ce_sum += float(loss_c.item())
-            del h_chunk, logits_c, loss_c, scaled_loss_c
+            del h_chunk, labels_c, logits_c, loss_c, scaled_loss_c, grad_chunk
 
         if selected_h.requires_grad:
             grad_to_prop = _cast_preserving_finite(grad_h_f32, selected_h.dtype, torch)
@@ -535,10 +652,10 @@ class TargetValueSolver:
         last_h_ref: Any,
         final_norm: Any,
         captured_next_inputs: dict[str, Any],
-        dev: str,
+        dev: Any,
         use_grad_checkpoint: bool = False,
     ) -> Any | None:
-        """Build & numerically verify a suffix-only runner `h -> last_hidden_state`."""
+        """Build & numerically verify a cross-device-safe suffix runner `h -> last_hidden_state`."""
         torch = self.torch
         layers = self.bridge.decoder_layers
         if not self.config.enable_suffix_autograd or final_norm is None:
@@ -549,12 +666,15 @@ class TargetValueSolver:
         # Final decoder layer: ONLY final_norm runs after target_layer_index!
         if target_layer_index == len(layers) - 1:
             def _final_norm_only(h_in: Any) -> Any:
-                return final_norm(h_in)
+                norm_dev = _module_device(final_norm, _tensor_device(h_in, dev), torch)
+                h_aligned = _move_to_device(h_in, norm_dev, torch)
+                return final_norm(h_aligned)
 
             try:
                 with torch.no_grad(), self._amp_context(dev):
                     probe_h = _final_norm_only(h_base_native)
-                diff = float((probe_h.float() - last_h_ref.float()).abs().max().item())
+                ref_aligned = _move_to_device(last_h_ref, _tensor_device(probe_h, dev), torch)
+                diff = float((probe_h.float() - ref_aligned.float()).abs().max().item())
                 if math.isfinite(diff) and diff < tol:
                     return _final_norm_only
             except Exception:
@@ -573,6 +693,7 @@ class TargetValueSolver:
 
         rest_args = _detach_structure(raw_args[1:], torch) if not hidden_in_kwargs else ()
         suf_kwargs = _detach_structure(dict(raw_kwargs), torch)
+        suf_kwargs.pop("hidden_states", None)
         suf_kwargs.pop("past_key_values", None)
         suf_kwargs.pop("past_key_value", None)
         suf_kwargs.pop("use_cache", None)
@@ -580,22 +701,34 @@ class TargetValueSolver:
         suffix_layers = layers[target_layer_index + 1 :]
         accepts_use_cache = [_layer_accepts_kwarg(ly, "use_cache") for ly in suffix_layers]
         ckpt_fn = torch.utils.checkpoint.checkpoint
+        args_by_dev: dict[Any, Any] = {}
+        kwargs_by_dev: dict[Any, dict[str, Any]] = {}
+
+        def _get_aligned_aux(layer_dev: Any) -> tuple[Any, dict[str, Any]]:
+            if layer_dev not in args_by_dev:
+                args_by_dev[layer_dev] = _move_to_device(rest_args, layer_dev, torch)
+                kwargs_by_dev[layer_dev] = _move_to_device(suf_kwargs, layer_dev, torch)
+            return args_by_dev[layer_dev], dict(kwargs_by_dev[layer_dev])
 
         def _invoke_layer(suf_layer: Any, pass_use_cache: bool, h_tensor: Any) -> Any:
-            kw = dict(suf_kwargs)
+            layer_dev = _module_device(suf_layer, _tensor_device(h_tensor, dev), torch)
+            h_aligned = _move_to_device(h_tensor, layer_dev, torch)
+            args_aligned, kw = _get_aligned_aux(layer_dev)
             if pass_use_cache:
                 kw["use_cache"] = False
             if hidden_in_kwargs:
-                kw["hidden_states"] = h_tensor
+                kw["hidden_states"] = h_aligned
                 out = suf_layer(**kw)
             else:
-                out = suf_layer(h_tensor, *rest_args, **kw)
+                out = suf_layer(h_aligned, *args_aligned, **kw)
             return out[0] if isinstance(out, tuple) else out
 
         def _suffix_forward(h_in: Any) -> Any:
             h_cur = h_in
             grad_active = torch.is_grad_enabled() and h_cur.requires_grad
             for suf_layer, pass_uc in zip(suffix_layers, accepts_use_cache):
+                layer_dev = _module_device(suf_layer, _tensor_device(h_cur, dev), torch)
+                h_cur = _move_to_device(h_cur, layer_dev, torch)
                 if use_grad_checkpoint and grad_active:
                     h_cur = ckpt_fn(
                         lambda x, _ly=suf_layer, _uc=pass_uc: _invoke_layer(_ly, _uc, x),
@@ -604,12 +737,15 @@ class TargetValueSolver:
                     )
                 else:
                     h_cur = _invoke_layer(suf_layer, pass_uc, h_cur)
+            norm_dev = _module_device(final_norm, _tensor_device(h_cur, dev), torch)
+            h_cur = _move_to_device(h_cur, norm_dev, torch)
             return final_norm(h_cur)
 
         try:
             with torch.no_grad(), self._amp_context(dev):
                 probe_h = _suffix_forward(h_base_native)
-            diff = float((probe_h.float() - last_h_ref.float()).abs().max().item())
+            ref_aligned = _move_to_device(last_h_ref, _tensor_device(probe_h, dev), torch)
+            diff = float((probe_h.float() - ref_aligned.float()).abs().max().item())
             if math.isfinite(diff) and diff < tol:
                 return _suffix_forward
         except Exception:
@@ -623,11 +759,11 @@ class TargetValueSolver:
         pad_id: int,
         force_grad_checkpoint: bool = False,
     ) -> tuple[list[TargetBandSample], float, float, bool, bool]:
-        """Solve one prepared mini-batch on the active model device."""
+        """Solve one prepared mini-batch on the active model device(s)."""
         torch = self.torch
         layers = self.bridge.decoder_layers
         target_layer_mod = layers[target_layer_index]
-        dev = getattr(self.bridge, "model_device", "cpu")
+        dev = self._resolve_input_device()
         use_chunked = self._can_use_chunked_lm_head()
         base_model = self.bridge.model.base_model if use_chunked else None
         lm_head = self.bridge.model.get_output_embeddings() if use_chunked else None
@@ -641,7 +777,7 @@ class TargetValueSolver:
             force_grad_checkpoint=force_grad_checkpoint,
         )
 
-        loss_mask = torch.zeros((bsz, seq_len), dtype=torch.bool, device=dev)
+        loss_mask = torch.zeros((bsz, seq_len), dtype=torch.bool, device=input_ids.device)
         for bi, (_, _, l_pos, _) in enumerate(batch_rows):
             loss_mask[bi, l_pos] = True
         shift_mask = loss_mask[:, :-1]
@@ -654,8 +790,8 @@ class TargetValueSolver:
         def _cap_hook(_mod: Any, _inp: Any, out: Any) -> None:
             h = out[0] if isinstance(out, tuple) else out
             if isinstance(h, torch.Tensor):
-                captured_h["h_native"] = h.detach().to(device=dev)
-                captured_h["h_f32"] = h.detach().to(device=dev, dtype=torch.float32)
+                captured_h["h_native"] = h.detach()
+                captured_h["h_f32"] = h.detach().to(dtype=torch.float32)
 
         def _next_pre_hook(_mod: Any, args: Any, kwargs: Any) -> None:
             captured_next_inputs["args"] = _detach_structure(args, torch)
@@ -683,13 +819,16 @@ class TargetValueSolver:
                         attention_mask=attention_mask,
                         use_cache=False,
                     )
-                    last_h_ref = getattr(b_out, "last_hidden_state", b_out[0]).detach()
+                    last_h_ref = _extract_last_hidden_state(b_out).detach()
+                    ref_dev = _tensor_device(last_h_ref, dev)
+                    shift_mask_ref = _move_to_device(shift_mask, ref_dev, torch)
+                    shift_labels_ref = _move_to_device(input_ids[:, 1:], ref_dev, torch)
                     batch_init_loss = self._chunked_ce_no_grad(
-                        last_h_ref[:, :-1, :][shift_mask],
-                        input_ids[:, 1:][shift_mask],
+                        last_h_ref[:, :-1, :][shift_mask_ref],
+                        shift_labels_ref[shift_mask_ref],
                         lm_head,
                     )
-                    del b_out
+                    del b_out, shift_mask_ref, shift_labels_ref
                 else:
                     base_out = self.bridge.model(
                         input_ids=input_ids,
@@ -697,14 +836,16 @@ class TargetValueSolver:
                         use_cache=False,
                     )
                     base_logits = base_out.logits[:, :-1, :]
-                    base_labels = input_ids[:, 1:]
+                    logits_dev = _tensor_device(base_logits, dev)
+                    shift_mask_logits = _move_to_device(shift_mask, logits_dev, torch)
+                    base_labels = _move_to_device(input_ids[:, 1:], logits_dev, torch)
                     batch_init_loss = float(
                         torch.nn.functional.cross_entropy(
-                            base_logits[shift_mask].float(),
-                            base_labels[shift_mask],
+                            base_logits[shift_mask_logits].float(),
+                            base_labels[shift_mask_logits],
                         ).item()
                     )
-                    del base_out, base_logits
+                    del base_out, base_logits, shift_mask_logits, base_labels
         finally:
             for ch in cap_handles:
                 ch.remove()
@@ -714,9 +855,12 @@ class TargetValueSolver:
 
         h_base_native = captured_h["h_native"]
         h_base = captured_h["h_f32"]
+        target_real_dev = h_base_native.device
+        target_dev = _tensor_device(h_base_native, target_real_dev)
         h_native_dtype = h_base_native.dtype
         hidden_dim = int(h_base.shape[-1])
-        loss_mask_f = loss_mask.unsqueeze(-1).to(dtype=torch.float32)
+        loss_mask_target = _move_to_device(loss_mask, target_dev, torch)
+        loss_mask_f = loss_mask_target.unsqueeze(-1).to(dtype=torch.float32)
 
         suffix_runner = (
             self._build_verified_suffix_runner(
@@ -739,15 +883,15 @@ class TargetValueSolver:
 
         per_sample_max_norm: list[float] = []
         for bi in range(bsz):
-            h_slice = h_base[bi, loss_mask[bi]]
+            h_slice = h_base[bi, loss_mask_target[bi]]
             base_n = float(torch.linalg.norm(h_slice).item()) if h_slice.numel() > 0 else 1.0
             per_sample_max_norm.append(max(1.0, base_n) * self.config.max_delta_norm_ratio)
 
-        # Master parameter & Adam state strictly in float32 even under FP16 model weights
+        # Master parameter & Adam state strictly in float32 on target_layer output device
         delta_h = torch.zeros(
             (bsz, seq_len, hidden_dim),
             dtype=torch.float32,
-            device=dev,
+            device=target_real_dev,
             requires_grad=True,
         )
         optimizer = torch.optim.Adam([delta_h], lr=self.config.lr)
@@ -780,7 +924,7 @@ class TargetValueSolver:
 
             # Add exact FP32 L2 regularization gradient without FP16 scale distortion
             if self.config.l2_reg > 0.0:
-                n_active = max(1, int(loss_mask.sum().item()) * hidden_dim)
+                n_active = max(1, int(loss_mask_target.sum().item()) * hidden_dim)
                 reg_grad = (
                     (2.0 * self.config.l2_reg / float(n_active))
                     * (delta_h.detach() * loss_mask_f)
@@ -795,7 +939,7 @@ class TargetValueSolver:
             optimizer.step()
             with torch.no_grad():
                 for bi in range(bsz):
-                    m_b = loss_mask[bi]
+                    m_b = loss_mask_target[bi]
                     if bool(m_b.any().item()):
                         d_norm = float(torch.linalg.norm(delta_h[bi, m_b]).item())
                         max_n = per_sample_max_norm[bi]
@@ -812,21 +956,22 @@ class TargetValueSolver:
         if suffix_runner is not None and lm_head is not None:
             for step_i in range(self.config.steps):
                 optimizer.zero_grad(set_to_none=True)
-                with self._amp_context(dev):
+                with self._amp_context(target_real_dev):
                     h_inj = _cast_preserving_finite(
                         h_base + delta_h * loss_mask_f,
                         h_native_dtype,
                         torch,
                     )
                     last_h = suffix_runner(h_inj)
-                sel_h = last_h[:, :-1, :][shift_mask]
+                shift_mask_last = _move_to_device(shift_mask, _tensor_device(last_h, dev), torch)
+                sel_h = last_h[:, :-1, :][shift_mask_last]
                 step_ce = self._chunked_ce_backward(
                     sel_h,
                     sel_labels,
                     lm_head,
                     loss_scale=loss_scale,
                 )
-                del h_inj, last_h, sel_h
+                del h_inj, last_h, shift_mask_last, sel_h
 
                 _apply_fp32_master_step(step_ce)
 
@@ -842,7 +987,11 @@ class TargetValueSolver:
                 if not isinstance(h, torch.Tensor):
                     return out
                 h_f32 = h.to(dtype=torch.float32)
-                dh = (delta_h * loss_mask_f).to(device=h.device, dtype=torch.float32)
+                dh = _move_to_device(
+                    delta_h * loss_mask_f,
+                    _tensor_device(h, h.device),
+                    torch,
+                ).to(dtype=torch.float32)
                 new_h = _cast_preserving_finite(h_f32 + dh, h.dtype, torch)
                 if isinstance(out, tuple):
                     return (new_h, *out[1:])
@@ -859,15 +1008,20 @@ class TargetValueSolver:
                                 attention_mask=attention_mask,
                                 use_cache=False,
                             )
-                        last_h = getattr(b_out, "last_hidden_state", b_out[0])
-                        sel_h = last_h[:, :-1, :][shift_mask]
+                        last_h = _extract_last_hidden_state(b_out)
+                        shift_mask_last = _move_to_device(
+                            shift_mask,
+                            _tensor_device(last_h, dev),
+                            torch,
+                        )
+                        sel_h = last_h[:, :-1, :][shift_mask_last]
                         step_ce = self._chunked_ce_backward(
                             sel_h,
                             sel_labels,
                             lm_head,
                             loss_scale=loss_scale,
                         )
-                        del b_out, last_h, sel_h
+                        del b_out, last_h, shift_mask_last, sel_h
                     else:
                         with self._amp_context(dev):
                             out = self.bridge.model(
@@ -876,14 +1030,17 @@ class TargetValueSolver:
                                 use_cache=False,
                             )
                         shift_logits = out.logits[:, :-1, :]
+                        logits_dev = _tensor_device(shift_logits, dev)
+                        shift_mask_logits = _move_to_device(shift_mask, logits_dev, torch)
+                        sel_labels_logits = _move_to_device(sel_labels, logits_dev, torch)
                         ce_loss = torch.nn.functional.cross_entropy(
-                            shift_logits[shift_mask].float(),
-                            sel_labels,
+                            shift_logits[shift_mask_logits].float(),
+                            sel_labels_logits,
                         )
                         scaled_ce = ce_loss * float(loss_scale) if loss_scale != 1.0 else ce_loss
                         scaled_ce.backward()
                         step_ce = float(ce_loss.item())
-                        del out, shift_logits, ce_loss, scaled_ce
+                        del out, shift_logits, shift_mask_logits, sel_labels_logits, ce_loss, scaled_ce
 
                     _apply_fp32_master_step(step_ce)
 
@@ -913,7 +1070,7 @@ class TargetValueSolver:
                 )
 
         del input_ids, attention_mask, h_base, h_base_native, delta_h, z_star, optimizer
-        if use_ckpt or dev.startswith("cuda"):
+        if use_ckpt or str(dev).startswith("cuda") or str(target_real_dev).startswith("cuda"):
             self._clear_cuda_cache(dev)
 
         return samples_out, batch_init_loss, batch_final_loss, suffix_used, ckpt_actually_used
@@ -956,7 +1113,7 @@ class TargetValueSolver:
 
         prepared.sort(key=lambda row: len(row[1]))
         pad_id = _resolve_pad_token_id(self.bridge)
-        dev = getattr(self.bridge, "model_device", "cpu")
+        dev = self._resolve_input_device()
         batch_size = max(1, self.config.batch_size)
 
         prev_grad_flags = [p.requires_grad for p in self.bridge.model.parameters()]
@@ -1122,7 +1279,7 @@ class TargetValueSolver:
         layer_mod = layers[layer_index]
         target_layer_mod = layers[target_layer_index]
         pad_id = _resolve_pad_token_id(self.bridge)
-        dev = getattr(self.bridge, "model_device", "cpu")
+        dev = self._resolve_input_device()
         batch_size = max(1, self.config.batch_size)
         hidden_dim = int(band_samples[0].target_hidden.shape[-1])
         use_base_only = self._can_use_chunked_lm_head()
@@ -1234,7 +1391,7 @@ class TargetValueSolver:
             handles.append(moe_container.register_forward_hook(_moe_in_hook))
             handles.append(router_mod.register_forward_hook(_router_out_hook))
 
-        def _accumulate_one_forward(sub_batch: Sequence[TargetBandSample], active_dev: str) -> None:
+        def _accumulate_one_forward(sub_batch: Sequence[TargetBandSample], active_dev: Any) -> None:
             batch_captured_x.clear()
             batch_captured_exp_in.clear()
             batch_captured_h.clear()
@@ -1570,14 +1727,14 @@ class TargetValueSolver:
 
         # Zero truncation: keep every token intact
         ids = self.bridge._sanitize_token_ids(list(token_ids))
-        dev = getattr(self.bridge, "model_device", "cpu")
+        dev = self._resolve_input_device()
         input_ids = torch.tensor([ids], dtype=torch.long, device=dev)
         use_chunked = self._can_use_chunked_lm_head()
         base_model = self.bridge.model.base_model if use_chunked else None
         lm_head = self.bridge.model.get_output_embeddings() if use_chunked else None
 
         loss_pos, _ = _compute_loss_and_preserve_positions(len(ids), loss_token_indices)
-        loss_idx_t = torch.tensor(loss_pos, dtype=torch.long, device=dev)
+        loss_idx_t = torch.tensor(loss_pos, dtype=torch.long, device=input_ids.device)
 
         captured: dict[str, Any] = {}
 
@@ -1590,15 +1747,17 @@ class TargetValueSolver:
                 captured["x"] = x.detach().to("cpu", dtype=torch.float32).reshape(-1, x.shape[-1])
                 captured["y"] = y.detach().to("cpu", dtype=torch.float32).reshape(-1, y.shape[-1])
                 captured["y_dtype"] = y.dtype
+                captured["y_device"] = y.device
 
         cap_handle = target_module.register_forward_hook(_capture_hook)
         try:
             with torch.no_grad(), self.bridge.sequential_layer_offload(), self._amp_context(dev):
                 if use_chunked and base_model is not None and lm_head is not None:
                     b_out = base_model(input_ids=input_ids, use_cache=False)
-                    last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                    last_h = _extract_last_hidden_state(b_out)
+                    loss_idx_h = _move_to_device(loss_idx_t, _tensor_device(last_h, dev), torch)
                     initial_loss = self._chunked_ce_no_grad(
-                        last_h[0, loss_idx_t, :],
+                        last_h[0, loss_idx_h, :],
                         input_ids[0, loss_idx_t + 1],
                         lm_head,
                     )
@@ -1623,8 +1782,9 @@ class TargetValueSolver:
         for p in self.bridge.model.parameters():
             p.requires_grad_(False)
 
-        # Keep delta_v & optimizer strictly in float32 even under FP16 model weights
-        delta_v = torch.zeros((m_tokens, out_dim), dtype=torch.float32, device=dev, requires_grad=True)
+        # Keep delta_v & optimizer strictly in float32 on target_module output device
+        y_dev = captured.get("y_device", _module_device(target_module, input_ids.device, torch))
+        delta_v = torch.zeros((m_tokens, out_dim), dtype=torch.float32, device=y_dev, requires_grad=True)
         optimizer = torch.optim.Adam([delta_v], lr=self.config.lr)
         y_norm = float(torch.linalg.norm(y_base).item()) or 1.0
         max_delta_abs = y_norm * self.config.max_delta_norm_ratio
@@ -1637,7 +1797,9 @@ class TargetValueSolver:
             if not isinstance(y, torch.Tensor) or y.numel() == 0:
                 return output
             y_f32 = y.to(dtype=torch.float32)
-            dv = delta_v.to(device=y.device, dtype=torch.float32).reshape(y.shape)
+            dv = _move_to_device(delta_v, _tensor_device(y, y.device), torch).to(
+                dtype=torch.float32
+            ).reshape(y.shape)
             new_y = _cast_preserving_finite(y_f32 + dv, y.dtype, torch)
             if isinstance(output, tuple):
                 return (new_y, *output[1:])
@@ -1652,9 +1814,14 @@ class TargetValueSolver:
                     if use_chunked and base_model is not None and lm_head is not None:
                         with self._amp_context(dev):
                             b_out = base_model(input_ids=input_ids, use_cache=False)
-                        last_h = getattr(b_out, "last_hidden_state", b_out[0])
+                        last_h = _extract_last_hidden_state(b_out)
+                        loss_idx_h = _move_to_device(
+                            loss_idx_t,
+                            _tensor_device(last_h, dev),
+                            torch,
+                        )
                         step_ce = self._chunked_ce_backward(
-                            last_h[0, loss_idx_t, :],
+                            last_h[0, loss_idx_h, :],
                             input_ids[0, loss_idx_t + 1],
                             lm_head,
                             loss_scale=loss_scale,
