@@ -1,8 +1,11 @@
 """Tiered Billion-to-Trillion Hugging Face Forward, Compilation & Generation Bridge.
 
-Automatically selects the optimal execution tier from live VRAM/RAM budgets:
+Automatically selects the optimal execution tier from live VRAM/RAM budgets,
+honors hardware-aware `MODEL_DTYPE` / `DeviceProfile.recommended_dtype` across
+all tiers, and prefers `attn_implementation="sdpa"` with automatic fallback so
+attention never materializes O(T^2) score matrices in VRAM:
 - Tier 1 (`gpu_resident`):
-    Model fits safely inside a single accelerator's free VRAM (>= 3x headroom).
+    Model fits safely inside a single accelerator's free VRAM.
     Fastest path with full GPU residency and KV-cache generation.
 - Tier 2a (`multi_gpu_sharded`):
     Multi-GPU node where low-precision (bf16/fp16) weights fit across all GPUs
@@ -92,6 +95,68 @@ def _require_torch_and_transformers() -> tuple[Any, Any]:
         raise HFBridgeError(
             "Both `torch` and `transformers` are required for HFForwardBridge."
         ) from exc
+
+
+def resolve_torch_dtype(
+    torch_mod: Any,
+    explicit_torch_dtype: Any = None,
+    model_dtype: str | None = None,
+    device_profile: DeviceProfile | None = None,
+    target_device: str = "cpu",
+) -> Any:
+    """Resolve the active `torch.dtype` from explicit override, config, or DeviceProfile."""
+    dtype_aliases = {
+        "bf16": torch_mod.bfloat16,
+        "bfloat16": torch_mod.bfloat16,
+        "fp16": torch_mod.float16,
+        "float16": torch_mod.float16,
+        "fp32": torch_mod.float32,
+        "float32": torch_mod.float32,
+    }
+
+    if explicit_torch_dtype is not None:
+        if isinstance(explicit_torch_dtype, str):
+            key = explicit_torch_dtype.strip().lower()
+            if key in dtype_aliases:
+                return dtype_aliases[key]
+        else:
+            return explicit_torch_dtype
+
+    if model_dtype is not None:
+        key = str(model_dtype).strip().lower()
+        if key and key != "auto":
+            if key in dtype_aliases:
+                return dtype_aliases[key]
+            raise HFBridgeError(
+                f"Unsupported model_dtype='{model_dtype}'. Expected one of auto, bf16, fp16, fp32."
+            )
+
+    if device_profile is not None and device_profile.recommended_dtype:
+        rec = str(device_profile.recommended_dtype).strip().lower()
+        if rec in dtype_aliases:
+            return dtype_aliases[rec]
+
+    if target_device.startswith("cuda") and torch_mod.cuda.is_available():
+        try:
+            gpu_count = int(torch_mod.cuda.device_count())
+            caps = [torch_mod.cuda.get_device_capability(i) for i in range(max(1, gpu_count))]
+            min_major = min(int(c[0]) for c in caps)
+            if min_major >= 8:
+                return torch_mod.bfloat16
+            if min_major == 7:
+                return torch_mod.float16
+            return torch_mod.float32
+        except Exception:
+            return (
+                torch_mod.bfloat16
+                if torch_mod.cuda.is_bf16_supported()
+                else torch_mod.float16
+            )
+
+    if target_device == "mps":
+        return torch_mod.float16
+
+    return torch_mod.float32
 
 
 def find_decoder_layers(model: Any) -> list[Any]:
@@ -291,6 +356,8 @@ class HFForwardBridge:
         torch_dtype: Any = None,
         trust_remote_code: bool = False,
         execution_tier: str = "auto",
+        model_dtype: str | None = None,
+        prefer_sdpa: bool = True,
     ) -> None:
         torch, transformers = _require_torch_and_transformers()
         self.torch = torch
@@ -314,6 +381,16 @@ class HFForwardBridge:
         self._saved_base_params: dict[str, Any] = {}
         self._offloaded_layer_events = 0
         self.use_layer_offload = False
+        self.prefer_sdpa = bool(prefer_sdpa)
+        self.attn_implementation = "default"
+
+        self.model_dtype = resolve_torch_dtype(
+            torch_mod=torch,
+            explicit_torch_dtype=torch_dtype,
+            model_dtype=model_dtype,
+            device_profile=device_profile,
+            target_device=self.target_device,
+        )
 
         disk_bytes = _estimate_disk_weight_bytes(self.model_dir)
         free_vram_gb = float(device_profile.effective_vram_gb) if device_profile is not None else 0.0
@@ -324,13 +401,14 @@ class HFForwardBridge:
 
         if execution_tier == "auto":
             has_safetensors = bool(list(self.model_dir.glob("*.safetensors")))
-            est_f32_bytes = max(disk_bytes * 2, disk_bytes)
+            is_16bit = self.model_dtype in (torch.float16, torch.bfloat16)
+            est_loaded_bytes = disk_bytes if is_16bit else max(disk_bytes * 2, disk_bytes)
             total_cluster_vram_bytes = free_vram_bytes * max(1, gpu_count)
 
             if (
                 self.target_device != "cpu"
                 and free_vram_bytes > 0
-                and int(est_f32_bytes * 3.0) < free_vram_bytes
+                and int(est_loaded_bytes * 3.0) < free_vram_bytes
             ):
                 resolved_tier = "gpu_resident"
             elif (
@@ -355,13 +433,13 @@ class HFForwardBridge:
             resolved_tier = execution_tier
 
         self.execution_tier = resolved_tier
-        self._nvme_compute_dtype = torch_dtype if torch_dtype is not None else torch.float32
+        self._nvme_compute_dtype = self.model_dtype
 
         if self.execution_tier == "meta_nvme_stream":
             self._init_meta_nvme_stream_model(trust_remote_code=trust_remote_code)
         else:
             self._init_loaded_model(
-                torch_dtype=torch_dtype,
+                dtype=self.model_dtype,
                 trust_remote_code=trust_remote_code,
                 free_vram_gb=free_vram_gb,
                 free_vram_bytes=free_vram_bytes,
@@ -376,58 +454,74 @@ class HFForwardBridge:
         except Exception:
             self.tokenizer = None
 
+    def _from_pretrained_with_dtype(self, dtype: Any, extra_kwargs: dict[str, Any]) -> Any:
+        transformers = self.transformers
+        try:
+            return transformers.AutoModelForCausalLM.from_pretrained(
+                str(self.model_dir),
+                dtype=dtype,
+                **extra_kwargs,
+            )
+        except TypeError as exc:
+            if "dtype" in str(exc) and "attn_implementation" not in str(exc):
+                return transformers.AutoModelForCausalLM.from_pretrained(
+                    str(self.model_dir),
+                    torch_dtype=dtype,
+                    **extra_kwargs,
+                )
+            raise
+
     def _init_loaded_model(
         self,
-        torch_dtype: Any,
+        dtype: Any,
         trust_remote_code: bool,
         free_vram_gb: float,
         free_vram_bytes: int,
     ) -> None:
-        torch = self.torch
-        transformers = self.transformers
-
-        if torch_dtype is not None:
-            dtype = torch_dtype
-        elif self.execution_tier == "multi_gpu_sharded":
-            dtype = (
-                torch.bfloat16
-                if (torch.cuda.is_available() and torch.cuda.is_bf16_supported())
-                else torch.float16
-            )
-        else:
-            dtype = torch.float32
-
         load_kwargs: dict[str, Any] = {
             "low_cpu_mem_usage": True,
             "device_map": "auto" if self.execution_tier == "multi_gpu_sharded" else None,
             "trust_remote_code": trust_remote_code,
         }
 
-        try:
+        loaded_model = None
+        if self.prefer_sdpa:
+            sdpa_kwargs = dict(load_kwargs)
+            sdpa_kwargs["attn_implementation"] = "sdpa"
             try:
-                self.model = transformers.AutoModelForCausalLM.from_pretrained(
-                    str(self.model_dir),
-                    dtype=dtype,
-                    **load_kwargs,
+                loaded_model = self._from_pretrained_with_dtype(dtype, sdpa_kwargs)
+                self.attn_implementation = str(
+                    getattr(loaded_model.config, "_attn_implementation", "sdpa") or "sdpa"
                 )
-            except TypeError:
-                self.model = transformers.AutoModelForCausalLM.from_pretrained(
-                    str(self.model_dir),
-                    torch_dtype=dtype,
-                    **load_kwargs,
+            except (TypeError, ValueError, RuntimeError, ImportError) as sdpa_exc:
+                print(
+                    f"[HFBridge][INFO] attn_implementation='sdpa' unsupported ({sdpa_exc}); "
+                    "falling back to architecture default attention.",
+                    file=sys.stderr,
+                    flush=True,
                 )
-        except Exception as exc:
-            raise HFBridgeError(
-                f"Failed to load AutoModelForCausalLM from '{self.model_dir}': {exc}"
-            ) from exc
+                loaded_model = None
 
+        if loaded_model is None:
+            try:
+                loaded_model = self._from_pretrained_with_dtype(dtype, load_kwargs)
+                self.attn_implementation = str(
+                    getattr(loaded_model.config, "_attn_implementation", "default") or "default"
+                )
+            except Exception as exc:
+                raise HFBridgeError(
+                    f"Failed to load AutoModelForCausalLM from '{self.model_dir}': {exc}"
+                ) from exc
+
+        self.model = loaded_model
         self.model.eval()
         self.decoder_layers = find_decoder_layers(self.model)
 
         if self.execution_tier == "multi_gpu_sharded":
             self.use_layer_offload = False
             print(
-                f"[HFBridge] Tier 2a (multi_gpu_sharded, dtype={dtype}) enabled across GPUs.",
+                f"[HFBridge] Tier 2a (multi_gpu_sharded, dtype={dtype}, attn={self.attn_implementation}) "
+                "enabled across GPUs.",
                 file=sys.stderr,
                 flush=True,
             )
@@ -444,7 +538,8 @@ class HFForwardBridge:
             self.model.to(self.target_device)
             self.use_layer_offload = False
             print(
-                f"[HFBridge] Tier 1 (gpu_resident): model ({model_bytes / BYTES_PER_GB:.2f} GB) "
+                f"[HFBridge] Tier 1 (gpu_resident): model ({model_bytes / BYTES_PER_GB:.2f} GB, "
+                f"dtype={dtype}, attn={self.attn_implementation}) "
                 f"loaded on {self.target_device} ({free_vram_gb:.2f} GB VRAM).",
                 file=sys.stderr,
                 flush=True,
@@ -455,7 +550,8 @@ class HFForwardBridge:
             if self.use_layer_offload:
                 self.execution_tier = "cpu_layer_offload"
                 print(
-                    f"[HFBridge] Tier 2b (cpu_layer_offload): model ({model_bytes / BYTES_PER_GB:.2f} GB) "
+                    f"[HFBridge] Tier 2b (cpu_layer_offload): model ({model_bytes / BYTES_PER_GB:.2f} GB, "
+                    f"dtype={dtype}, attn={self.attn_implementation}) "
                     f"streams 1 decoder layer at a time to {self.target_device}.",
                     file=sys.stderr,
                     flush=True,
@@ -473,11 +569,37 @@ class HFForwardBridge:
                 str(self.model_dir),
                 trust_remote_code=trust_remote_code,
             )
-            with torch.device("meta"):
-                self.model = transformers.AutoModelForCausalLM.from_config(
-                    cfg,
-                    trust_remote_code=trust_remote_code,
+            loaded_meta = None
+            if self.prefer_sdpa:
+                try:
+                    with torch.device("meta"):
+                        loaded_meta = transformers.AutoModelForCausalLM.from_config(
+                            cfg,
+                            attn_implementation="sdpa",
+                            trust_remote_code=trust_remote_code,
+                        )
+                    self.attn_implementation = str(
+                        getattr(loaded_meta.config, "_attn_implementation", "sdpa") or "sdpa"
+                    )
+                except (TypeError, ValueError, RuntimeError, ImportError) as sdpa_exc:
+                    print(
+                        f"[HFBridge][INFO] Tier 3 attn_implementation='sdpa' unsupported ({sdpa_exc}); "
+                        "falling back to architecture default attention.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    loaded_meta = None
+
+            if loaded_meta is None:
+                with torch.device("meta"):
+                    loaded_meta = transformers.AutoModelForCausalLM.from_config(
+                        cfg,
+                        trust_remote_code=trust_remote_code,
+                    )
+                self.attn_implementation = str(
+                    getattr(loaded_meta.config, "_attn_implementation", "default") or "default"
                 )
+            self.model = loaded_meta
         except Exception as exc:
             raise HFBridgeError(
                 f"Failed to initialize meta-device skeleton from '{self.model_dir}': {exc}"
@@ -524,7 +646,8 @@ class HFForwardBridge:
         print(
             f"[HFBridge] Tier 3 (meta_nvme_stream): 0-RAM skeleton ready "
             f"({len(self._nvme_reader.weight_map)} indexed NVMe tensors, "
-            f"{len(hook_targets)} streamed module units -> exec={exec_dev}).",
+            f"{len(hook_targets)} streamed module units -> exec={exec_dev}, "
+            f"dtype={self._nvme_compute_dtype}, attn={self.attn_implementation}).",
             file=sys.stderr,
             flush=True,
         )
@@ -1016,7 +1139,8 @@ class HFForwardBridge:
         valid_reply = len(gen_ids) > 0 and bool(gen_text.strip())
         note = (
             f"Live HF forward probe generated {len(gen_ids)} token(s) "
-            f"(tier={self.execution_tier}, thinking_tags={'detected' if emitted_pair else 'none'})."
+            f"(tier={self.execution_tier}, dtype={self.model_dtype}, "
+            f"attn={self.attn_implementation}, thinking_tags={'detected' if emitted_pair else 'none'})."
         )
         return LiveProbeResult(
             generated_text=gen_text,

@@ -1,12 +1,14 @@
-"""Anti-Parrot Multi-Hop Verification Gate for Avishkar-Core v3.
+"""Anti-Parrot Multi-Hop Verification Gate for Avishkar-Core v3.2.
 
 Evaluates compiled weights before any export or Hugging Face upload is allowed:
 1. Direct recall probe
 2. Paraphrased generalization probe
 3. Multi-hop reasoning & thinking-tag discipline probe
 4. Anti-parrot & repetition collapse detector
-5. Perplexity delta + weight/locality preservation audit (including 100%
-   preservation of untouched MoE experts and finite tensor invariants)
+5. Perplexity delta + weight/locality preservation audit (supporting chained
+   Stage-0 -> Stage-1 -> Stage-2 reference anchors while strictly blocking
+   NaN/Inf, shape/dtype corruption, excessive Stage-2 drift, and untouched MoE
+   expert mutations)
 
 If weak multi-hop reasoning is detected while weight locality remains healthy,
 the gate can invoke targeted single-layer local micro-polish via
@@ -102,6 +104,12 @@ class VerificationThresholds:
     max_weight_drift_ratio: float = 0.12
     require_thinking_tags_on_thinking_model: bool = True
     forbid_thinking_tags_on_nonthinking_model: bool = True
+
+    @classmethod
+    def from_config(cls, config: Any) -> VerificationThresholds:
+        """Build thresholds wired from AvishkarConfig (e.g., MAX_WEIGHT_DRIFT_RATIO=0.18)."""
+        drift = float(getattr(config, "max_weight_drift_ratio", cls.max_weight_drift_ratio))
+        return cls(max_weight_drift_ratio=drift)
 
 
 @dataclass(frozen=True)
@@ -261,7 +269,6 @@ def compute_parrot_ratio(prompt: str, response: str) -> float:
     if p_clean and p_clean == r_clean:
         return 1.0
 
-    # Check if the response just echoes the full prompt with trivial padding
     if p_clean and len(p_clean) >= 12 and p_clean in r_clean:
         extra_chars = len(r_clean) - len(p_clean)
         if extra_chars < max(12, int(len(p_clean) * 0.25)):
@@ -276,7 +283,6 @@ def compute_parrot_ratio(prompt: str, response: str) -> float:
 
     p_set = set(p_words)
     overlap_count = sum(1 for w in r_words if w in p_set)
-    # 3-gram verbatim copy check
     p_ngrams = set(zip(p_words, p_words[1:], p_words[2:])) if len(p_words) >= 3 else set()
     r_ngrams = list(zip(r_words, r_words[1:], r_words[2:])) if len(r_words) >= 3 else []
     ngram_copy = (
@@ -286,7 +292,6 @@ def compute_parrot_ratio(prompt: str, response: str) -> float:
     )
 
     lexical_overlap = overlap_count / float(len(r_words))
-    # Only flag high lexical overlap when response adds little new vocabulary
     if len(r_words) <= len(p_words) + 2:
         return max(lexical_overlap, ngram_copy)
     return max(ngram_copy, lexical_overlap * 0.75)
@@ -325,7 +330,6 @@ def _check_thinking_tag_discipline(
                     return False, f"Non-thinking model leaked forbidden thinking tag '{tag}'."
         return True, None
 
-    # Thinking model check
     open_tag = think.open_tag or "<think>"
     close_tag = think.close_tag or "</think>"
     has_open = open_tag in response
@@ -360,6 +364,22 @@ def _strip_thinking_block(response: str, profile: ModelProfile) -> tuple[str, st
     return "", response
 
 
+def _merge_reference_anchors(
+    reference_weights: Mapping[str, Any] | None = None,
+    stage0_reference_weights: Mapping[str, Any] | None = None,
+    stage1_reference_weights: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Merge Stage-0, Stage-1, and explicit reference anchors in precedence order."""
+    merged: dict[str, Any] = {}
+    if stage0_reference_weights:
+        merged.update(stage0_reference_weights)
+    if stage1_reference_weights:
+        merged.update(stage1_reference_weights)
+    if reference_weights:
+        merged.update(reference_weights)
+    return merged
+
+
 def evaluate_response_case(
     case: VerificationCase,
     response: str,
@@ -374,21 +394,18 @@ def evaluate_response_case(
     lower_answer = eval_target.lower()
     lower_think_and_ans = (thinking_text + "\n" + eval_target).lower()
 
-    # Keyword recall score
     if case.expected_keywords:
         hits = sum(1 for kw in case.expected_keywords if kw.lower() in lower_answer)
         keyword_score = hits / float(len(case.expected_keywords))
     else:
         keyword_score = 1.0 if eval_target.strip() else 0.0
 
-    # Multi-hop intermediate reasoning coverage
     if case.reasoning_hops:
         hop_hits = sum(1 for hop in case.reasoning_hops if hop.lower() in lower_think_and_ans)
         hop_score = hop_hits / float(len(case.reasoning_hops))
     else:
         hop_score = keyword_score
 
-    # Forbidden substring check
     forbidden_hit = False
     for bad in case.forbidden_substrings:
         if bad and bad.lower() in lower_full:
@@ -451,19 +468,27 @@ def audit_weight_locality(
     expected_untouched_experts: Mapping[int, Sequence[int]] | None = None,
     perplexity_fn: Callable[[LayerStreamer], tuple[float, float]] | None = None,
     reference_weights: Mapping[str, Any] | None = None,
+    stage0_reference_weights: Mapping[str, Any] | None = None,
+    stage1_reference_weights: Mapping[str, Any] | None = None,
 ) -> LocalityAudit:
     """Audit finite tensors, relative Frobenius weight drift, MoE preservation, and perplexity.
 
-    When `reference_weights` is provided (e.g., post-Stage-0 pruned tensors),
-    Stage 1/2 locality drift for any tensor present in `reference_weights` is
-    measured against `reference_weights[name]` instead of the unpruned disk
-    shard, while still strictly verifying finite values, exact shape, and exact
-    dtype on every dirty tensor.
+    Supports chained Stage-0 -> Stage-1 -> Stage-2 reference anchors:
+    `effective_refs` merges `stage0_reference_weights`, `stage1_reference_weights`,
+    and `reference_weights` so Stage-2 locality drift is audited cleanly against
+    the post-Stage-1 (or post-Stage-0) anchor, while still strictly blocking
+    NaN/Inf, shape/dtype corruption, excessive Stage-2 drift, and untouched MoE
+    expert mutations.
     """
     dirty_names = streamer.store.dirty_tensor_names
     notes: list[str] = []
     finite_ok = True
     drifts: list[float] = []
+    effective_refs = _merge_reference_anchors(
+        reference_weights=reference_weights,
+        stage0_reference_weights=stage0_reference_weights,
+        stage1_reference_weights=stage1_reference_weights,
+    )
 
     try:
         import torch  # type: ignore[import-not-found]
@@ -473,7 +498,6 @@ def audit_weight_locality(
         torch = None
         has_torch = False
 
-    # Inspect every modified tensor in overlay vs its reference (post-Stage-0 or base shard)
     for name in dirty_names:
         updated_t, from_ov = streamer.store.read_tensor(name)
         if not from_ov:
@@ -485,10 +509,8 @@ def audit_weight_locality(
                 continue
 
             ref_t: Any = None
-            if reference_weights is not None and name in reference_weights:
-                candidate_ref = reference_weights[name]
-                if isinstance(candidate_ref, torch.Tensor):
-                    ref_t = candidate_ref
+            if name in effective_refs and isinstance(effective_refs[name], torch.Tensor):
+                ref_t = effective_refs[name]
 
             if ref_t is None:
                 shard_name = streamer.manifest.tensor_to_shard.get(name)
@@ -527,7 +549,6 @@ def audit_weight_locality(
             f"Max relative weight drift {max_drift:.4f} exceeds limit {thresholds.max_weight_drift_ratio:.4f}."
         )
 
-    # Check untouched MoE experts remain 100% preserved across Stage 1/2
     untouched_ok = True
     if profile.topology.moe.is_moe and expected_untouched_experts:
         dirty_set = set(dirty_names)
@@ -539,15 +560,14 @@ def audit_weight_locality(
                 for param_name in spec.expert_params.get(eid, ()):
                     if param_name not in dirty_set:
                         continue
-                    preserved_post_stage0 = False
+                    preserved_from_ref = False
                     if (
                         has_torch
-                        and reference_weights is not None
-                        and param_name in reference_weights
-                        and isinstance(reference_weights[param_name], torch.Tensor)
+                        and param_name in effective_refs
+                        and isinstance(effective_refs[param_name], torch.Tensor)
                     ):
                         cur_t, _ = streamer.store.read_tensor(param_name)
-                        ref_t = reference_weights[param_name]
+                        ref_t = effective_refs[param_name]
                         if (
                             isinstance(cur_t, torch.Tensor)
                             and tuple(cur_t.shape) == tuple(ref_t.shape)
@@ -559,8 +579,8 @@ def audit_weight_locality(
                                 )
                             )
                         ):
-                            preserved_post_stage0 = True
-                    if not preserved_post_stage0:
+                            preserved_from_ref = True
+                    if not preserved_from_ref:
                         untouched_ok = False
                         notes.append(
                             f"Untouched MoE expert {eid} on layer {layer_idx} was unexpectedly modified ({param_name})."
@@ -572,7 +592,6 @@ def audit_weight_locality(
         compiled_ppl = max(1e-6, float(compiled_ppl))
         ppl_delta = (compiled_ppl - base_ppl) / base_ppl
     else:
-        # Smooth, monotone analytical perplexity proxy from measured Frobenius drift
         base_ppl = 10.0
         compiled_ppl = base_ppl * math.exp(min(5.0, mean_drift * 1.5))
         ppl_delta = (compiled_ppl - base_ppl) / base_ppl
@@ -582,7 +601,6 @@ def audit_weight_locality(
             f"Perplexity increased by {ppl_delta:.2%} (limit {thresholds.max_perplexity_delta_ratio:.2%})."
         )
 
-    # Compute normalized locality score in [0, 1]
     if not finite_ok or not untouched_ok:
         locality_score = 0.0
     else:
@@ -676,6 +694,8 @@ class AntiParrotVerificationGate:
         expected_untouched_experts: Mapping[int, Sequence[int]] | None = None,
         perplexity_fn: Callable[[LayerStreamer], tuple[float, float]] | None = None,
         reference_weights: Mapping[str, Any] | None = None,
+        stage0_reference_weights: Mapping[str, Any] | None = None,
+        stage1_reference_weights: Mapping[str, Any] | None = None,
     ) -> VerificationReport:
         """Run all probes + weight locality audit and emit a strict VerificationReport."""
         if not cases:
@@ -719,6 +739,8 @@ class AntiParrotVerificationGate:
             expected_untouched_experts=expected_untouched_experts,
             perplexity_fn=perplexity_fn,
             reference_weights=reference_weights,
+            stage0_reference_weights=stage0_reference_weights,
+            stage1_reference_weights=stage1_reference_weights,
         )
         combined_locality = min(locality_audit.locality_score, case_locality_score)
 
@@ -795,13 +817,22 @@ class AntiParrotVerificationGate:
         polish_token_ids: Sequence[int] | None = None,
         auto_rollback_on_fail: bool = False,
         reference_weights: Mapping[str, Any] | None = None,
+        stage0_reference_weights: Mapping[str, Any] | None = None,
+        stage1_reference_weights: Mapping[str, Any] | None = None,
     ) -> VerificationReport:
         """Verify compiled weights; if weak reasoning is found, micro-polish 1 layer & re-verify."""
-        effective_ref = (
-            reference_weights
-            if reference_weights is not None
-            else getattr(pipeline, "stage0_reference_weights", None)
-        )
+        if (
+            reference_weights is None
+            and stage0_reference_weights is None
+            and stage1_reference_weights is None
+        ):
+            effective_ref = (
+                getattr(pipeline, "final_reference_weights", None)
+                or getattr(pipeline, "stage0_reference_weights", None)
+            )
+        else:
+            effective_ref = reference_weights
+
         report = self.evaluate(
             streamer=pipeline.streamer,
             cases=cases,
@@ -809,6 +840,8 @@ class AntiParrotVerificationGate:
             expected_untouched_experts=expected_untouched_experts,
             perplexity_fn=perplexity_fn,
             reference_weights=effective_ref,
+            stage0_reference_weights=stage0_reference_weights,
+            stage1_reference_weights=stage1_reference_weights,
         )
 
         if not report.passed and report.recommended_micro_polish_layers:
@@ -827,6 +860,8 @@ class AntiParrotVerificationGate:
                 expected_untouched_experts=expected_untouched_experts,
                 perplexity_fn=perplexity_fn,
                 reference_weights=effective_ref,
+                stage0_reference_weights=stage0_reference_weights,
+                stage1_reference_weights=stage1_reference_weights,
             )
             rechecked.micro_polish_applied.extend(polish_results)
             report = rechecked

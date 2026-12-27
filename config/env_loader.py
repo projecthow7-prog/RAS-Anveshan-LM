@@ -1,4 +1,4 @@
-"""Master .env configuration loader and validator for Avishkar-Core v3.
+"""Master .env configuration loader and validator for Avishkar-Core v3.2.
 
 Uses python-dotenv when available and seamlessly falls back to a built-in
 POSIX/.env parser so Termux, minimal VPS, and fresh Python environments run
@@ -18,6 +18,7 @@ VALID_INTERFACES = frozenset({"auto", "cli", "telegram"})
 VALID_BACKENDS = frozenset({"auto", "cuda", "rocm", "mps", "cpu", "control"})
 VALID_NATIVE_ACCEL = frozenset({"auto", "rust", "python"})
 VALID_TRITON_MODES = frozenset({"auto", "true", "false"})
+VALID_MODEL_DTYPES = frozenset({"auto", "bf16", "fp16", "fp32"})
 DEFAULT_PROTECTED_LANGUAGES: tuple[str, ...] = ("hi", "en", "hinglish", "code")
 
 _LANG_TOKEN_RE = re.compile(r"^[a-z0-9_+-]+$")
@@ -234,7 +235,7 @@ def mask_secret(secret: str) -> str:
 
 @dataclass(frozen=True)
 class AvishkarConfig:
-    """Validated runtime configuration for Avishkar-Core v3."""
+    """Validated runtime configuration for Avishkar-Core v3.2."""
 
     hf_token: str
     base_model_id: str
@@ -261,6 +262,15 @@ class AvishkarConfig:
     language_prune_max_ppl_ratio: float = 1.05
     thinking_max_new_tokens: int = 512
     thinking_repetition_penalty: float = 1.08
+    model_dtype: str = "auto"
+    grad_checkpoint_seq_len: int = 1024
+    stage1_max_relative_delta: float = 0.15
+    stage2_max_relative_delta: float = 0.08
+    anchor_stage2_on_stage1: bool = True
+    max_weight_drift_ratio: float = 0.18
+    checkpoint_every_batches: int = 25
+    auto_resume: bool = False
+    checkpoint_dir: str = "auto"
 
     @property
     def has_pretrain_stage(self) -> bool:
@@ -326,6 +336,15 @@ class AvishkarConfig:
             "language_prune_max_ppl_ratio": self.language_prune_max_ppl_ratio,
             "thinking_max_new_tokens": self.thinking_max_new_tokens,
             "thinking_repetition_penalty": self.thinking_repetition_penalty,
+            "model_dtype": self.model_dtype,
+            "grad_checkpoint_seq_len": self.grad_checkpoint_seq_len,
+            "stage1_max_relative_delta": self.stage1_max_relative_delta,
+            "stage2_max_relative_delta": self.stage2_max_relative_delta,
+            "anchor_stage2_on_stage1": self.anchor_stage2_on_stage1,
+            "max_weight_drift_ratio": self.max_weight_drift_ratio,
+            "checkpoint_every_batches": self.checkpoint_every_batches,
+            "auto_resume": self.auto_resume,
+            "checkpoint_dir": self.checkpoint_dir,
             "has_pretrain_stage": self.has_pretrain_stage,
             "has_telegram_config": self.has_telegram_config,
             "source_env_file": str(self.source_env_file) if self.source_env_file else "<none>",
@@ -423,6 +442,63 @@ def load_config(
         errors,
         max_value=2.5,
     )
+    model_dtype = _parse_enum(
+        "MODEL_DTYPE", get_str("MODEL_DTYPE"), "auto", VALID_MODEL_DTYPES, errors
+    )
+    grad_checkpoint_seq_len = _parse_int(
+        "GRAD_CHECKPOINT_SEQ_LEN",
+        get_str("GRAD_CHECKPOINT_SEQ_LEN"),
+        1024,
+        0,
+        errors,
+    )
+    stage1_max_relative_delta = _parse_float(
+        "STAGE1_MAX_RELATIVE_DELTA",
+        get_str("STAGE1_MAX_RELATIVE_DELTA"),
+        0.15,
+        0.0,
+        True,
+        errors,
+        max_value=1.0,
+    )
+    stage2_max_relative_delta = _parse_float(
+        "STAGE2_MAX_RELATIVE_DELTA",
+        get_str("STAGE2_MAX_RELATIVE_DELTA"),
+        0.08,
+        0.0,
+        True,
+        errors,
+        max_value=1.0,
+    )
+    anchor_stage2_on_stage1 = _parse_bool(
+        "ANCHOR_STAGE2_ON_STAGE1",
+        get_str("ANCHOR_STAGE2_ON_STAGE1"),
+        True,
+        errors,
+    )
+    max_weight_drift_ratio = _parse_float(
+        "MAX_WEIGHT_DRIFT_RATIO",
+        get_str("MAX_WEIGHT_DRIFT_RATIO"),
+        0.18,
+        0.0,
+        True,
+        errors,
+        max_value=1.0,
+    )
+    checkpoint_every_batches = _parse_int(
+        "CHECKPOINT_EVERY_BATCHES",
+        get_str("CHECKPOINT_EVERY_BATCHES"),
+        25,
+        0,
+        errors,
+    )
+    auto_resume = _parse_bool(
+        "AUTO_RESUME",
+        get_str("AUTO_RESUME"),
+        False,
+        errors,
+    )
+    checkpoint_dir = get_str("CHECKPOINT_DIR") or "auto"
 
     if errors:
         raise ConfigValidationError(errors)
@@ -453,4 +529,13 @@ def load_config(
         language_prune_max_ppl_ratio=language_prune_max_ppl_ratio,
         thinking_max_new_tokens=thinking_max_new_tokens,
         thinking_repetition_penalty=thinking_repetition_penalty,
+        model_dtype=model_dtype,
+        grad_checkpoint_seq_len=grad_checkpoint_seq_len,
+        stage1_max_relative_delta=stage1_max_relative_delta,
+        stage2_max_relative_delta=stage2_max_relative_delta,
+        anchor_stage2_on_stage1=anchor_stage2_on_stage1,
+        max_weight_drift_ratio=max_weight_drift_ratio,
+        checkpoint_every_batches=checkpoint_every_batches,
+        auto_resume=auto_resume,
+        checkpoint_dir=checkpoint_dir,
     )

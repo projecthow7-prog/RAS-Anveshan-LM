@@ -1,12 +1,13 @@
-"""Avishkar-Core v3 — Master Orchestrator Entrypoint.
+"""Avishkar-Core v3.2 — Master Orchestrator Entrypoint.
 
 Connects all 8 Subsystems cleanly for Billion-to-Trillion models & Unlimited Datasets:
-  1. Config (.env) + Device & Environment Probe + Smart Non-TMPFS Scratch Storage Resolver
+  1. Config (.env) + Hardware-Aware Device & Environment Probe + Smart Non-TMPFS Scratch Storage Resolver
   2. HF Auth + Model Fetcher (Temp-Routed) + Constant-RAM Dataset Streamer (Zero Hard Data Limits)
   3. Micro-Plugin Adapter Registry + Universal Model Scanner -> artifacts/model_profile.json
-  4. Exact-Schema Dataset & Identity-Clean ChatTemplate Compiler (Thinking/Non-Thinking Switch)
-  5. Zero-Leak Layer-by-Layer Streamer + Tiered VRAM/Multi-GPU/Meta-NVMe HFForwardBridge
-  6. Stage 0 Protected Language Pruner + Suffix-Autograd & Router-Aligned MEMIT Compiler + O(k) Reservoir Eval Gate
+  4. Exact-Schema Dataset & Identity-Clean ChatTemplate Compiler (Thinking/Non-Thinking Switch, Zero Truncation)
+  5. Zero-Leak Layer-by-Layer Streamer + Tiered VRAM/Multi-GPU/Meta-NVMe HFForwardBridge (Auto-Dtype + SDPA)
+  6. Stage 0 Protected Language Pruner + Suffix-Autograd/Grad-Checkpointed & Router-Aligned MEMIT Compiler
+     + Stage-Chained Trust-Region + Atomic Macro-Batch Checkpointing/Resume + O(k) Reservoir Eval Gate
   7. Dual Control Interface (Local CLI vs Admin-Locked Telegram Bot Terminal)
   8. Verification-Gated Identity-Clean Sharded Safetensors Exporter & Resumable HF Auto-Uploader
 """
@@ -44,7 +45,7 @@ from compiler.verification_gate import (
     build_default_verification_cases,
 )
 from compiler.weight_compiler import WeightUpdateConfig
-from config.env_loader import AvishkarConfig, load_config
+from config.env_loader import AvishkarConfig, VALID_MODEL_DTYPES, load_config
 from core.device_probe import DeviceProfile, probe_device
 from core.env_detector import EnvironmentProfile, detect_environment
 from core.storage_resolver import ResolvedStorage, resolve_temp_storage
@@ -57,6 +58,7 @@ from io_hf.model_uploader import (
     export_verified_model,
     upload_verified_export,
 )
+from runtime.checkpoint_manager import CheckpointManager, resolve_checkpoint_dir
 from runtime.hf_forward_bridge import HFForwardBridge, VALID_EXECUTION_TIERS
 from runtime.layer_streamer import LayerStreamer
 from runtime.memory_pool import DoubleBufferPool
@@ -102,7 +104,7 @@ def resolve_generation_params(
 
 @dataclass
 class OrchestratorRunResult:
-    """Complete auditable result of one end-to-end Avishkar-Core v3 run."""
+    """Complete auditable result of one end-to-end Avishkar-Core v3.2 run."""
 
     config_safe: dict[str, Any]
     device_profile: DeviceProfile
@@ -113,6 +115,7 @@ class OrchestratorRunResult:
     profile_artifact_path: Path
     execution_tier: str = "none"
     temp_storage: ResolvedStorage | None = None
+    checkpoint_dir: Path | None = None
     compile_report: TwoStageCompilationReport | None = None
     verification_report: VerificationReport | None = None
     export_manifest: ExportManifest | None = None
@@ -125,6 +128,7 @@ class OrchestratorRunResult:
             "device": self.device_profile.to_dict(),
             "environment": self.env_profile.to_dict(),
             "temp_storage": self.temp_storage.to_dict() if self.temp_storage else None,
+            "checkpoint_dir": str(self.checkpoint_dir) if self.checkpoint_dir else None,
             "auth": self.auth_status.to_dict(),
             "manifest": self.manifest.to_dict(),
             "profile_artifact_path": str(self.profile_artifact_path),
@@ -309,9 +313,11 @@ def run_avishkar_pipeline(
     auto_approve_upload: bool = False,
     synthetic_dev: bool = False,
     execution_tier: str = "auto",
+    model_dtype: str | None = None,
     export_dir: str | Path | None = None,
     shard_size_bytes_override: int | None = None,
     compile_mode: str = "add",
+    step_scale: float = 0.65,
     max_pretrain_records: int | None = None,
     max_finetune_records: int | None = None,
     allow_network_auth: bool = False,
@@ -324,13 +330,16 @@ def run_avishkar_pipeline(
     thinking_max_new_tokens: int | None = None,
     thinking_repetition_penalty: float | None = None,
     resolved_storage: ResolvedStorage | None = None,
+    resume: bool | None = None,
+    checkpoint_dir: str | Path | None = None,
+    checkpoint_every_batches: int | None = None,
     cli_input: TextIO | None = None,
     cli_output: TextIO | None = None,
     telegram_sender: Callable[[int, str], None] | None = None,
     is_tty_override: bool | None = None,
     display_profile: bool = True,
 ) -> OrchestratorRunResult:
-    """Execute the full Avishkar-Core v3 workflow across all 8 Subsystems."""
+    """Execute the full Avishkar-Core v3.2 workflow across all 8 Subsystems."""
     # --- Subsystem 1: Master .env + Device, Environment & Smart Temp Storage Probe ---
     config = load_config(env_file=env_file, environ=environ)
     if config.hf_token and config.hf_token.strip():
@@ -370,12 +379,18 @@ def run_avishkar_pipeline(
         storage=temp_storage,
     )
 
-    use_real_bridge = (not synthetic_dev) and (not manifest.metadata_only) and device_profile.can_compile_weights
+    effective_model_dtype = model_dtype if model_dtype is not None else config.model_dtype
+    use_real_bridge = (
+        (not synthetic_dev)
+        and (not manifest.metadata_only)
+        and device_profile.can_compile_weights
+    )
     bridge_ctx = (
         HFForwardBridge(
             manifest.local_dir,
             device_profile=device_profile,
             execution_tier=execution_tier,
+            model_dtype=effective_model_dtype,
         )
         if use_real_bridge
         else nullcontext(None)
@@ -392,6 +407,17 @@ def run_avishkar_pipeline(
             prefer_rich=False,
         )
 
+        ckpt_setting = (
+            str(checkpoint_dir)
+            if checkpoint_dir is not None
+            else str(getattr(config, "checkpoint_dir", "auto"))
+        )
+        resolved_ckpt_dir = resolve_checkpoint_dir(
+            checkpoint_dir_setting=ckpt_setting,
+            temp_storage=temp_storage,
+            fallback_root=config.cache_dir,
+        )
+
         run_result = OrchestratorRunResult(
             config_safe=config.to_safe_dict(),
             device_profile=device_profile,
@@ -402,6 +428,7 @@ def run_avishkar_pipeline(
             profile_artifact_path=profile_path,
             execution_tier=hf_bridge.execution_tier if hf_bridge is not None else "synthetic_dev",
             temp_storage=temp_storage,
+            checkpoint_dir=resolved_ckpt_dir,
         )
 
         if scan_only or not device_profile.can_compile_weights:
@@ -415,20 +442,32 @@ def run_avishkar_pipeline(
             else (temp_storage.staging_dir / "compiled_export")
         )
 
-        effective_update_cfg = (
-            update_config
-            if update_config is not None
-            else (
-                WeightUpdateConfig(mode=compile_mode, step_scale=0.65, max_relative_delta=0.06)
+        if update_config is not None:
+            effective_update_cfg = update_config
+            s1_delta_override: float | None = None
+            s2_delta_override: float | None = None
+        else:
+            effective_update_cfg = (
+                WeightUpdateConfig(
+                    mode=compile_mode,
+                    step_scale=float(step_scale),
+                    max_relative_delta=config.stage2_max_relative_delta,
+                )
                 if use_real_bridge
                 else WeightUpdateConfig(mode=compile_mode)
             )
-        )
+            s1_delta_override = config.stage1_max_relative_delta
+            s2_delta_override = config.stage2_max_relative_delta
 
         effective_solve_cfg = (
             target_solve_config
             if target_solve_config is not None
-            else TargetValueSolveConfig(steps=12, batch_size=4, target_loss=0.35)
+            else TargetValueSolveConfig(
+                steps=12,
+                batch_size=4,
+                target_loss=0.35,
+                grad_checkpoint_seq_len=config.grad_checkpoint_seq_len,
+            )
         )
 
         effective_prune_cfg = (
@@ -440,6 +479,21 @@ def run_avishkar_pipeline(
                 other_language_retention=config.other_language_retention,
                 max_ppl_ratio=config.language_prune_max_ppl_ratio,
             )
+        )
+
+        effective_resume = bool(config.auto_resume if resume is None else resume)
+        effective_ckpt_every = (
+            config.checkpoint_every_batches
+            if checkpoint_every_batches is None
+            else max(0, int(checkpoint_every_batches))
+        )
+        checkpoint_manager: CheckpointManager | None = (
+            CheckpointManager(
+                checkpoint_dir=resolved_ckpt_dir,
+                model_id=model_profile.model_source or config.base_model_id,
+            )
+            if (use_real_bridge or effective_resume or checkpoint_dir is not None)
+            else None
         )
 
         with LayerStreamer(manifest, model_profile, memory_pool) as streamer:
@@ -454,8 +508,14 @@ def run_avishkar_pipeline(
                     update_config=effective_update_cfg,
                     target_solve_config=effective_solve_cfg,
                     language_pruning_config=effective_prune_cfg,
+                    stage1_max_relative_delta=s1_delta_override,
+                    stage2_max_relative_delta=s2_delta_override,
+                    anchor_stage2_on_stage1=config.anchor_stage2_on_stage1,
+                    checkpoint_every_batches=effective_ckpt_every,
+                    resume_from_checkpoint=effective_resume,
                 ),
                 hf_bridge=hf_bridge,
+                checkpoint_manager=checkpoint_manager,
             )
 
             cases, ppl_records = _collect_eval_records_and_cases(
@@ -525,10 +585,14 @@ def run_avishkar_pipeline(
                 thresholds=(
                     verification_thresholds
                     if verification_thresholds is not None
-                    else VerificationThresholds()
+                    else VerificationThresholds.from_config(config)
                 ),
             )
-            stage0_ref_weights = compile_report.stage0_reference_weights or None
+            chained_ref_weights = (
+                compile_report.final_reference_weights
+                or compile_report.stage0_reference_weights
+                or None
+            )
             verification_report = gate.verify_and_polish(
                 pipeline=pipeline,
                 cases=cases,
@@ -536,7 +600,7 @@ def run_avishkar_pipeline(
                 expected_untouched_experts=untouched_map,
                 perplexity_fn=perplexity_fn,
                 auto_rollback_on_fail=False,
-                reference_weights=stage0_ref_weights,
+                reference_weights=chained_ref_weights,
             )
             run_result.verification_report = verification_report
 
@@ -578,7 +642,11 @@ def run_avishkar_pipeline(
                     responder=eval_responder,
                     expected_untouched_experts=untouched_map,
                     perplexity_fn=perplexity_fn,
-                    reference_weights=pipeline.stage0_reference_weights or None,
+                    reference_weights=(
+                        pipeline.final_reference_weights
+                        or pipeline.stage0_reference_weights
+                        or None
+                    ),
                 ),
                 rollback_fn=pipeline.rollback_all,
                 upload_fn=_perform_export_and_upload,
@@ -613,7 +681,7 @@ def run_avishkar_pipeline(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="avishkar-core-v3",
-        description="Avishkar-Core v3 — Universal Hybrid Weight Compiler & HF Auto-Publisher",
+        description="Avishkar-Core v3.2 — Universal Hybrid Weight Compiler & HF Auto-Publisher",
     )
     parser.add_argument("--env-file", default=".env", help="Path to master .env control file")
     parser.add_argument(
@@ -648,9 +716,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Hardware execution tier (auto selects GPU-resident, multi-GPU, CPU-offload, or 1T meta_nvme_stream)",
     )
     parser.add_argument(
+        "--model-dtype",
+        choices=sorted(VALID_MODEL_DTYPES),
+        default=None,
+        help="Override MODEL_DTYPE from .env (auto | bf16 | fp16 | fp32)",
+    )
+    parser.add_argument(
         "--export-dir",
         default=None,
         help="Target directory for sharded safetensors export bundle (default: resolved temp staging dir)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume compilation from the latest atomic macro-batch checkpoint",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        default=None,
+        help="Directory for atomic macro-batch checkpoints (default: CHECKPOINT_DIR from .env)",
+    )
+    parser.add_argument(
+        "--checkpoint-every-batches",
+        type=int,
+        default=None,
+        help="Save checkpoint every N macro-batches (0 = stage boundaries only; default from .env)",
     )
     parser.add_argument(
         "--mode",
@@ -668,8 +758,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-relative-delta",
         type=float,
-        default=0.06,
-        help="Per-tensor Frobenius norm cap (kept safely under VerificationGate drift ceiling)",
+        default=None,
+        help="Optional uniform per-tensor Frobenius norm cap overriding STAGE1/STAGE2_MAX_RELATIVE_DELTA",
     )
     parser.add_argument(
         "--disable-language-pruning",
@@ -711,20 +801,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(list(argv) if argv is not None else None)
     base_cfg = load_config(env_file=args.env_file)
-    update_cfg = (
-        WeightUpdateConfig(mode=args.mode)
-        if args.synthetic_dev
-        else WeightUpdateConfig(
+
+    if args.synthetic_dev:
+        update_cfg: WeightUpdateConfig | None = WeightUpdateConfig(mode=args.mode)
+    elif args.max_relative_delta is not None:
+        update_cfg = WeightUpdateConfig(
             mode=args.mode,
             step_scale=args.step_scale,
             max_relative_delta=args.max_relative_delta,
         )
-    )
+    else:
+        update_cfg = None
+
     solve_cfg = TargetValueSolveConfig(
         steps=args.solve_steps,
         batch_size=args.batch_size,
         macro_batch_size=args.macro_batch_size,
         target_loss=args.target_loss,
+        grad_checkpoint_seq_len=base_cfg.grad_checkpoint_seq_len,
     )
     prune_cfg = LanguagePruningConfig(
         enabled=(False if args.disable_language_pruning else base_cfg.enable_language_pruning),
@@ -748,8 +842,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         auto_approve_upload=args.auto_approve_upload,
         synthetic_dev=args.synthetic_dev,
         execution_tier=args.execution_tier,
+        model_dtype=args.model_dtype,
         export_dir=args.export_dir,
         compile_mode=args.mode,
+        step_scale=args.step_scale,
         max_pretrain_records=args.max_pretrain,
         max_finetune_records=args.max_finetune,
         update_config=update_cfg,
@@ -757,6 +853,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         language_pruning_config=prune_cfg,
         thinking_max_new_tokens=args.thinking_max_new_tokens,
         thinking_repetition_penalty=args.thinking_repetition_penalty,
+        resume=(True if args.resume else None),
+        checkpoint_dir=args.checkpoint_dir,
+        checkpoint_every_batches=args.checkpoint_every_batches,
         cli_output=(sys.stderr if args.json_summary else None),
         display_profile=(not args.json_summary),
     )

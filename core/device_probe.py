@@ -1,4 +1,4 @@
-"""Hardware, memory, and compute-backend probe for Avishkar-Core v3.
+"""Hardware, memory, and compute-backend probe for Avishkar-Core v3.2.
 
 All heavy ML/GPU packages (torch, triton, safetensors, tokenizers, psutil) are
 imported lazily so minimal environments, Python 3.14 workspaces without torch,
@@ -19,6 +19,15 @@ from typing import Any, Mapping
 from config.env_loader import AvishkarConfig
 
 BYTES_PER_GB = 1024 ** 3
+
+_DTYPE_OVERRIDE_MAP: dict[str, str] = {
+    "bf16": "bfloat16",
+    "bfloat16": "bfloat16",
+    "fp16": "float16",
+    "float16": "float16",
+    "fp32": "float32",
+    "float32": "float32",
+}
 
 
 class BackendUnavailableError(RuntimeError):
@@ -52,6 +61,7 @@ class RawHardwareSnapshot:
     total_vram_gb: float
     free_vram_gb: float
     bf16_supported: bool
+    cuda_compute_capability: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +95,7 @@ class DeviceProfile:
     recommended_dtype: str
     can_compile_weights: bool
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    cuda_compute_capability: tuple[int, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,6 +116,11 @@ class DeviceProfile:
             "tokenizers_available": self.tokenizers_available,
             "gpu_name": self.gpu_name,
             "gpu_count": self.gpu_count,
+            "cuda_compute_capability": (
+                list(self.cuda_compute_capability)
+                if self.cuda_compute_capability is not None
+                else None
+            ),
             "total_ram_gb": self.total_ram_gb,
             "available_ram_gb": self.available_ram_gb,
             "effective_ram_gb": self.effective_ram_gb,
@@ -118,8 +134,13 @@ class DeviceProfile:
         }
 
     def summary_line(self) -> str:
+        cc_str = (
+            f", sm_{self.cuda_compute_capability[0]}{self.cuda_compute_capability[1]}"
+            if self.cuda_compute_capability is not None
+            else ""
+        )
         gpu_part = (
-            f"{self.gpu_name} ({self.effective_vram_gb:.2f}GB VRAM)"
+            f"{self.gpu_name} ({self.effective_vram_gb:.2f}GB VRAM{cc_str})"
             if self.gpu_name and self.effective_vram_gb > 0
             else "No GPU"
         )
@@ -212,6 +233,28 @@ def _module_present(name: str) -> bool:
         return False
 
 
+def _probe_min_cuda_capability(torch_mod: Any, gpu_count: int) -> tuple[int, int] | None:
+    """Capture minimum (major, minor) CUDA compute capability across all visible GPUs."""
+    caps: list[tuple[int, int]] = []
+    for idx in range(max(0, int(gpu_count))):
+        cap: tuple[int, int] | None = None
+        try:
+            raw = torch_mod.cuda.get_device_capability(idx)
+            if isinstance(raw, (tuple, list)) and len(raw) >= 2:
+                cap = (int(raw[0]), int(raw[1]))
+        except Exception:
+            cap = None
+        if cap is None:
+            try:
+                props = torch_mod.cuda.get_device_properties(idx)
+                cap = (int(props.major), int(props.minor))
+            except Exception:
+                cap = None
+        if cap is not None:
+            caps.append(cap)
+    return min(caps) if caps else None
+
+
 def collect_raw_hardware_snapshot(
     environ: Mapping[str, str] | None = None,
 ) -> RawHardwareSnapshot:
@@ -250,6 +293,7 @@ def collect_raw_hardware_snapshot(
     total_vram_gb = 0.0
     free_vram_gb = 0.0
     bf16_supported = False
+    cuda_compute_capability: tuple[int, int] | None = None
 
     if _module_present("torch"):
         try:
@@ -267,6 +311,8 @@ def collect_raw_hardware_snapshot(
                     props = torch.cuda.get_device_properties(0)
                     gpu_name = str(props.name)
                     total_vram_gb = _round_gb(props.total_memory / BYTES_PER_GB)
+                    if not is_rocm:
+                        cuda_compute_capability = _probe_min_cuda_capability(torch, gpu_count)
                     try:
                         free_bytes, _ = torch.cuda.mem_get_info(0)
                         free_vram_gb = _round_gb(free_bytes / BYTES_PER_GB)
@@ -313,6 +359,7 @@ def collect_raw_hardware_snapshot(
         total_vram_gb=total_vram_gb,
         free_vram_gb=free_vram_gb,
         bf16_supported=bf16_supported,
+        cuda_compute_capability=cuda_compute_capability,
     )
 
 
@@ -342,6 +389,49 @@ def _backend_supported(backend: str, snap: RawHardwareSnapshot) -> bool:
     return False
 
 
+def _resolve_recommended_dtype(
+    selected_backend: str,
+    snap: RawHardwareSnapshot,
+    model_dtype_policy: str,
+    warnings: list[str],
+) -> str:
+    """Resolve hardware-aware dtype: Ampere+ -> bf16, Volta/Turing -> fp16, older/CPU -> fp32."""
+    policy = (model_dtype_policy or "auto").strip().lower()
+    if policy != "auto":
+        resolved = _DTYPE_OVERRIDE_MAP.get(policy, "float32")
+        if (
+            resolved == "bfloat16"
+            and selected_backend == "cuda"
+            and snap.cuda_compute_capability is not None
+            and snap.cuda_compute_capability[0] < 8
+        ):
+            major, minor = snap.cuda_compute_capability
+            warnings.append(
+                f"MODEL_DTYPE=bf16 forced on CUDA sm_{major}{minor} (lacks native BF16 Tensor Cores; "
+                "expect slower software emulation than fp16)."
+            )
+        elif resolved == "float16" and selected_backend == "cpu":
+            warnings.append(
+                "MODEL_DTYPE=fp16 forced on CPU; some CPU kernels may upcast or run slower than fp32."
+            )
+        return resolved
+
+    if selected_backend == "cuda":
+        if snap.cuda_compute_capability is not None:
+            major, _minor = snap.cuda_compute_capability
+            if major >= 8:
+                return "bfloat16"
+            if major == 7:
+                return "float16"
+            return "float32"
+        return "bfloat16" if snap.bf16_supported else "float16"
+    if selected_backend == "rocm":
+        return "bfloat16" if snap.bf16_supported else "float16"
+    if selected_backend == "mps":
+        return "float16"
+    return "float32"
+
+
 def resolve_device_profile(
     snap: RawHardwareSnapshot,
     config: AvishkarConfig | None = None,
@@ -352,6 +442,7 @@ def resolve_device_profile(
     requested = config.compute_backend if config is not None else "auto"
     triton_policy = config.enable_triton if config is not None else "auto"
     native_policy = config.native_accel if config is not None else "auto"
+    model_dtype_policy = getattr(config, "model_dtype", "auto") if config is not None else "auto"
     cap_vram = config.max_vram_gb if config is not None else 0.0
     cap_ram = config.max_ram_gb if config is not None else 0.0
 
@@ -425,12 +516,12 @@ def resolve_device_profile(
         effective_vram_gb = 0.0
         slot_gb = _round_gb(max(0.25, (effective_ram_gb * 0.40) / 2.0))
 
-    if selected in {"cuda", "rocm"}:
-        recommended_dtype = "bfloat16" if snap.bf16_supported else "float16"
-    elif selected == "mps":
-        recommended_dtype = "float16"
-    else:
-        recommended_dtype = "float32"
+    recommended_dtype = _resolve_recommended_dtype(
+        selected_backend=selected,
+        snap=snap,
+        model_dtype_policy=model_dtype_policy,
+        warnings=warnings,
+    )
 
     return DeviceProfile(
         os_name=snap.os_name,
@@ -460,6 +551,9 @@ def resolve_device_profile(
         recommended_dtype=recommended_dtype,
         can_compile_weights=selected in {"cuda", "rocm", "mps", "cpu"},
         warnings=tuple(warnings),
+        cuda_compute_capability=(
+            snap.cuda_compute_capability if selected == "cuda" else None
+        ),
     )
 
 

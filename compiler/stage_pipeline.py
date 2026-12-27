@@ -1,24 +1,37 @@
-"""Production Three-Stage Weight Compilation Pipeline (Constant-RAM Streaming).
+"""Production Three-Stage Weight Compilation Pipeline (Constant-RAM Streaming, v3.2).
 
-Orchestrates unlimited-dataset, zero-limit weight compilation across Dense and
-Sparse-MoE models:
+Orchestrates unlimited-dataset, zero-limit, zero-truncation weight compilation
+across Dense and Sparse-MoE models with Stage-Chained Trust-Regions and
+crash-safe macro-batch checkpointing:
 0. Stage 0 — Protected Language Pruning (Runs right after model load, before Stage 1):
    Two-tier pruning that dampens non-target scripts in `embed_tokens`/`lm_head`
    to `other_language_retention` (0.01) without changing `vocab_size`, and
    prunes non-target activations in decoder layers strictly inside the
    orthogonal null-space of Protected Probes (hi, en, hinglish, code) with
-   automatic per-layer PPL rollback.
+   automatic per-layer PPL rollback. Snapshots modified tensors into
+   `stage0_reference_weights`.
 1. Stage 1 — Pre-Compile (Optional with clean Auto-Skip when HF_PRETRAIN_REPO is empty):
    Streams the ENTIRE plain-text / JSONL pretrain corpus in exact order into
    overlapping token chunks in constant host RAM (macro-batches) and compiles
-   into `knowledge_layers`.
+   into `knowledge_layers` anchored on `stage0_reference_weights` with
+   `stage1_max_relative_delta`. When `anchor_stage2_on_stage1=True`, snapshots
+   Stage-1-modified overlay tensors into `stage1_reference_weights` (merged on
+   top of `stage0_reference_weights` as `post_stage1_reference_weights`).
 2. Stage 2 — Fine-Compile:
    Streams ALL exact-schema finetune records in exact order in constant-RAM
-   macro-batches, applying the strict Thinking vs Non-Thinking switch + native
-   `chat_template`, and compiles target answer/thinking tokens jointly across
-   Dense projections and router-aligned MoE experts while carrying
-   `running_diag_c0` across macro-batches to prevent catastrophic forgetting.
-3. Explicit `--synthetic-dev` Mode:
+   macro-batches WITHOUT truncating a single token (relying on suffix gradient
+   checkpointing + OOM shield for long sequences), applies the strict Thinking
+   vs Non-Thinking switch + native `chat_template`, and compiles target
+   answer/thinking tokens jointly across Dense projections and router-aligned
+   MoE experts anchored on `post_stage1_reference_weights` with its own fresh
+   `stage2_max_relative_delta` Trust-Region while carrying `running_diag_c0`.
+3. Atomic Macro-Batch Checkpointing & Resume:
+   When `checkpoint_manager` is supplied, saves atomically after Stage 0, every
+   `checkpoint_every_batches` macro-batches during Stage 1 & Stage 2, and upon
+   Stage 1 / Stage 2 completion. Resuming restores overlay + `running_diag_c0`
+   + reference anchors, skips completed stages, and deterministically
+   fast-forwards streams by exact `records_done`.
+4. Explicit `--synthetic-dev` Mode:
    Preserved strictly for offline deterministic tests without HF models.
 """
 
@@ -26,6 +39,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace as dc_replace
 import gc
+from itertools import islice
 import sys
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -60,8 +74,9 @@ from io_hf.dataset_streamer import (
     stream_finetune_dataset,
     stream_pretrain_dataset,
 )
+from runtime.checkpoint_manager import CheckpointManager, CheckpointState
 from runtime.layer_streamer import LayerStreamer
-from runtime.moe_router_tracer import LayerRouterTrace, MoERouterTracer, MoERoutingTrace
+from runtime.moe_router_tracer import MoERouterTracer, MoERoutingTrace
 from scanner.model_scanner import ModelProfile
 
 OUT_PROJ_SUFFIXES: tuple[str, ...] = (
@@ -72,6 +87,8 @@ OUT_PROJ_SUFFIXES: tuple[str, ...] = (
     "o_proj.weight",
     "out_proj.weight",
 )
+
+_DEFAULT_UPDATE_MAX_REL_DELTA = WeightUpdateConfig().max_relative_delta
 
 
 @dataclass(frozen=True)
@@ -89,6 +106,11 @@ class PipelineConfig:
         default_factory=TargetValueSolveConfig
     )
     language_pruning_config: LanguagePruningConfig | None = None
+    stage1_max_relative_delta: float | None = None
+    stage2_max_relative_delta: float | None = None
+    anchor_stage2_on_stage1: bool | None = None
+    checkpoint_every_batches: int | None = None
+    resume_from_checkpoint: bool = False
 
 
 @dataclass
@@ -109,6 +131,7 @@ class StageReport:
     moe_preserved_expert_ratio: float = 1.0
     activation_mode: str = "synthetic_dev"
     layer_results: list[LayerCompileResult] = field(default_factory=list)
+    resumed_from_records: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +149,7 @@ class StageReport:
             "tensors_modified": sorted(set(self.tensors_modified)),
             "moe_preserved_expert_ratio": round(self.moe_preserved_expert_ratio, 4),
             "activation_mode": self.activation_mode,
+            "resumed_from_records": self.resumed_from_records,
         }
 
     def summary_line(self) -> str:
@@ -156,6 +180,10 @@ class TwoStageCompilationReport:
     used_real_activations: bool = False
     stage0: Stage0PruningReport | None = None
     stage0_reference_weights: dict[str, Any] = field(default_factory=dict, repr=False)
+    stage1_reference_weights: dict[str, Any] = field(default_factory=dict, repr=False)
+    final_reference_weights: dict[str, Any] = field(default_factory=dict, repr=False)
+    resumed_from_checkpoint: bool = False
+    checkpoints_saved: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,6 +198,8 @@ class TwoStageCompilationReport:
             "total_modified_tensors": len(set(self.all_modified_tensors)),
             "peak_resident_bytes": self.peak_resident_bytes,
             "final_resident_bytes": self.final_resident_bytes,
+            "resumed_from_checkpoint": self.resumed_from_checkpoint,
+            "checkpoints_saved": self.checkpoints_saved,
         }
 
 
@@ -188,12 +218,13 @@ def _iter_pretrain_chunks(
     max_tokens: int,
     stride: int,
     eos_token_id: int | None = None,
+    chunk_idx_offset: int = 0,
 ) -> Iterator[SequenceTrainingItem]:
     """Stream fixed-window overlapping chunks from an arbitrary-length pretrain iterator in O(1) RAM."""
     win = max(8, int(max_tokens))
     step = max(4, min(win, int(stride)))
     buf: list[int] = []
-    chunk_idx = 0
+    chunk_idx = int(chunk_idx_offset)
 
     for sample in sample_iter:
         if sample.token_ids:
@@ -232,11 +263,17 @@ def _iter_macro_batches(item_iter: Iterator[Any], macro_batch_size: int) -> Iter
 def _build_finetune_training_items(
     samples: Sequence[CompiledFinetuneSample],
     target_mode: str,
-    max_tokens: int,
+    max_tokens: int | None = None,
 ) -> list[SequenceTrainingItem]:
-    """Build SequenceTrainingItem for EVERY finetune sample (never truncating target answers)."""
+    """Build SequenceTrainingItem for EVERY finetune sample with ZERO token truncation.
+
+    `max_tokens` is retained strictly as an unused backward-compatible parameter;
+    long records (e.g. 6,824+ token Max_Thinking traces) are compiled completely
+    intact and protected against CUDA OOM by suffix gradient checkpointing and
+    chunked `lm_head` backward inside `TargetValueSolver`.
+    """
+    _ = max_tokens
     items: list[SequenceTrainingItem] = []
-    win = max(16, int(max_tokens))
 
     for sample in samples:
         tokens = list(sample.token_ids)
@@ -255,33 +292,13 @@ def _build_finetune_training_items(
         if not target_idx:
             continue
 
-        if len(tokens) > win:
-            last_target = max(target_idx)
-            first_target = min(target_idx)
-            end = min(len(tokens), max(last_target + 1, win))
-            start = max(0, end - win)
-            if first_target < start:
-                start = max(0, first_target - 8)
-                end = min(len(tokens), start + win)
-            sliced_tokens = tokens[start:end]
-            shifted_idx = [i - start for i in target_idx if start < i < end]
-            if not shifted_idx:
-                continue
-            items.append(
-                SequenceTrainingItem(
-                    sample_id=sample.record_id,
-                    token_ids=tuple(sliced_tokens),
-                    loss_token_indices=tuple(shifted_idx),
-                )
+        items.append(
+            SequenceTrainingItem(
+                sample_id=sample.record_id,
+                token_ids=tuple(tokens),
+                loss_token_indices=tuple(target_idx),
             )
-        else:
-            items.append(
-                SequenceTrainingItem(
-                    sample_id=sample.record_id,
-                    token_ids=tuple(tokens),
-                    loss_token_indices=tuple(target_idx),
-                )
-            )
+        )
     return items
 
 
@@ -320,7 +337,7 @@ def _filter_output_projections(targets: Sequence[tuple[str, str]]) -> list[tuple
 
 
 class TwoStageCompilerPipeline:
-    """Orchestrates Stage 0 Language Pruning, Stage 1 Pre-Compile, Stage 2 Fine-Compile, Micro-Polish, and Rollback."""
+    """Orchestrates Stage 0 Language Pruning, Stage 1 Pre-Compile, Stage 2 Fine-Compile, Micro-Polish, Checkpoint/Resume, and Rollback."""
 
     def __init__(
         self,
@@ -330,14 +347,57 @@ class TwoStageCompilerPipeline:
         pipeline_config: PipelineConfig | None = None,
         tokenizer: Any = None,
         hf_bridge: Any = None,
+        checkpoint_manager: CheckpointManager | None = None,
     ) -> None:
         self.config = config
         self.profile = profile
         self.streamer = streamer
         self.pipeline_config = pipeline_config if pipeline_config is not None else PipelineConfig()
         self.hf_bridge = hf_bridge
+        self.checkpoint_manager = checkpoint_manager
         self.use_real_activations = bool(
             hf_bridge is not None and not self.pipeline_config.synthetic_dev
+        )
+
+        # Resolve Stage 1 & Stage 2 Trust-Region caps while respecting explicit caller overrides
+        upd_delta = float(self.pipeline_config.update_config.max_relative_delta)
+        explicit_upd_delta = abs(upd_delta - _DEFAULT_UPDATE_MAX_REL_DELTA) > 1e-12
+
+        if self.pipeline_config.stage1_max_relative_delta is not None:
+            self.stage1_max_relative_delta = float(self.pipeline_config.stage1_max_relative_delta)
+        elif explicit_upd_delta:
+            self.stage1_max_relative_delta = upd_delta
+        else:
+            self.stage1_max_relative_delta = float(
+                getattr(self.config, "stage1_max_relative_delta", upd_delta)
+            )
+
+        if self.pipeline_config.stage2_max_relative_delta is not None:
+            self.stage2_max_relative_delta = float(self.pipeline_config.stage2_max_relative_delta)
+        elif explicit_upd_delta:
+            self.stage2_max_relative_delta = upd_delta
+        else:
+            self.stage2_max_relative_delta = float(
+                getattr(self.config, "stage2_max_relative_delta", upd_delta)
+            )
+
+        if self.pipeline_config.anchor_stage2_on_stage1 is not None:
+            self.anchor_stage2_on_stage1 = bool(self.pipeline_config.anchor_stage2_on_stage1)
+        else:
+            self.anchor_stage2_on_stage1 = bool(
+                getattr(self.config, "anchor_stage2_on_stage1", True)
+            )
+
+        if self.pipeline_config.checkpoint_every_batches is not None:
+            self.checkpoint_every_batches = max(0, int(self.pipeline_config.checkpoint_every_batches))
+        else:
+            self.checkpoint_every_batches = max(
+                0, int(getattr(self.config, "checkpoint_every_batches", 25))
+            )
+
+        self.resume_enabled = bool(
+            self.pipeline_config.resume_from_checkpoint
+            or getattr(self.config, "auto_resume", False)
         )
 
         effective_tokenizer = (
@@ -385,6 +445,116 @@ class TwoStageCompilerPipeline:
         self._last_moe_trace: MoERoutingTrace | None = None
         self._running_diag_c0: dict[str, Any] = {}
         self.stage0_reference_weights: dict[str, Any] = {}
+        self.stage1_reference_weights: dict[str, Any] = {}
+        self._ckpt_state = CheckpointState(
+            model_id=self.profile.model_source or self.config.base_model_id
+        )
+        self._resumed_from_checkpoint = False
+        self._checkpoints_saved = 0
+
+    @property
+    def post_stage1_reference_weights(self) -> dict[str, Any]:
+        """Merged Stage-0 + Stage-1 reference weights when Stage-2 anchoring is active."""
+        merged = dict(self.stage0_reference_weights)
+        if self.anchor_stage2_on_stage1 and self.stage1_reference_weights:
+            merged.update(self.stage1_reference_weights)
+        return merged
+
+    @property
+    def final_reference_weights(self) -> dict[str, Any]:
+        """Reference anchor used by VerificationGate to audit final Stage-2 locality drift."""
+        return self.post_stage1_reference_weights
+
+    def _snapshot_stage1_reference_weights(self) -> None:
+        """Snapshot ONLY Stage-1-modified overlay tensors as detached CPU clones."""
+        self.stage1_reference_weights.clear()
+        if not self.anchor_stage2_on_stage1:
+            return
+        for t_name in sorted(self._stage_modified_history["stage1_precompile"]):
+            tensor_val, from_ov = self.streamer.store.read_tensor(t_name)
+            if from_ov and hasattr(tensor_val, "detach"):
+                self.stage1_reference_weights[t_name] = (
+                    tensor_val.detach().to(device="cpu").clone()
+                )
+
+    def _save_checkpoint(self, reason: str) -> None:
+        if self.checkpoint_manager is None:
+            return
+        self._ckpt_state.stage0_tensor_names = sorted(
+            self._stage_modified_history["stage0_language_pruning"]
+        )
+        self._ckpt_state.stage1_tensor_names = sorted(
+            self._stage_modified_history["stage1_precompile"]
+        )
+        self._ckpt_state.stage2_tensor_names = sorted(
+            self._stage_modified_history["stage2_finecompile"]
+        )
+        self.checkpoint_manager.save(
+            state=self._ckpt_state,
+            store=self.streamer.store,
+            running_diag_c0=self._running_diag_c0,
+            stage0_reference_weights=self.stage0_reference_weights,
+            stage1_reference_weights=self.stage1_reference_weights,
+        )
+        self._checkpoints_saved += 1
+        print(
+            f"[Checkpoint] Saved ({reason}) -> {self.checkpoint_manager.checkpoint_dir} | "
+            f"s0={self._ckpt_state.stage0_done} s1={self._ckpt_state.stage1_done}"
+            f"(rec={self._ckpt_state.stage1_records_done},mb={self._ckpt_state.stage1_batches_done}) "
+            f"s2={self._ckpt_state.stage2_done}"
+            f"(rec={self._ckpt_state.stage2_records_done},mb={self._ckpt_state.stage2_batches_done})",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def _maybe_restore_checkpoint(self) -> bool:
+        if (
+            self.checkpoint_manager is None
+            or not self.resume_enabled
+            or not self.checkpoint_manager.has_checkpoint()
+        ):
+            return False
+
+        loaded = self.checkpoint_manager.load(
+            expected_model_id=self._ckpt_state.model_id,
+            strict_model_match=True,
+        )
+        if loaded is None:
+            return False
+
+        restored_tensors = self.checkpoint_manager.restore_into_store(
+            self.streamer.store,
+            loaded,
+        )
+        if self.hf_bridge is not None:
+            if hasattr(self.hf_bridge, "sync_overlay_weights"):
+                self.hf_bridge.sync_overlay_weights(self.streamer.store)
+            else:
+                self.hf_bridge.apply_overlay_weights(self.streamer.store)
+
+        self._running_diag_c0 = dict(loaded.running_diag_c0)
+        self.stage0_reference_weights = dict(loaded.stage0_reference_weights)
+        self.stage1_reference_weights = dict(loaded.stage1_reference_weights)
+        self._stage_modified_history["stage0_language_pruning"] = set(
+            loaded.state.stage0_tensor_names
+        )
+        self._stage_modified_history["stage1_precompile"] = set(
+            loaded.state.stage1_tensor_names
+        )
+        self._stage_modified_history["stage2_finecompile"] = set(
+            loaded.state.stage2_tensor_names
+        )
+        self._ckpt_state = loaded.state
+        self._resumed_from_checkpoint = True
+        print(
+            f"[Checkpoint] Resumed from {loaded.checkpoint_dir} ({restored_tensors} overlay tensors) | "
+            f"s0={loaded.state.stage0_done} s1={loaded.state.stage1_done}"
+            f"(rec={loaded.state.stage1_records_done}) s2={loaded.state.stage2_done}"
+            f"(rec={loaded.state.stage2_records_done})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return True
 
     def _merge_moe_trace(self, new_trace: MoERoutingTrace) -> None:
         """Merge active/untouched MoE experts across streaming macro-batches safely."""
@@ -474,8 +644,21 @@ class TwoStageCompilerPipeline:
         perplexity_override_fn: Callable[[int | None], float] | None = None,
     ) -> Stage0PruningReport:
         """Stage 0: Two-tier Protected Language Pruning right after model load (before Stage 1)."""
+        if self._resumed_from_checkpoint and self._ckpt_state.stage0_done:
+            return Stage0PruningReport(
+                executed=False,
+                skipped=True,
+                skip_reason="Resumed from checkpoint (Stage 0 already completed).",
+                protected_languages=self.language_pruning_config.protected_languages,
+                other_language_retention=self.language_pruning_config.other_language_retention,
+                max_ppl_ratio=self.language_pruning_config.max_ppl_ratio,
+                tensors_modified=list(self._ckpt_state.stage0_tensor_names),
+            )
+
         self.stage0_reference_weights.clear()
         if not self.use_real_activations or self.hf_bridge is None:
+            self._ckpt_state.stage0_done = True
+            self._save_checkpoint("stage0_skipped_synthetic")
             return Stage0PruningReport(
                 executed=False,
                 skipped=True,
@@ -490,8 +673,6 @@ class TwoStageCompilerPipeline:
             hf_bridge=self.hf_bridge,
             perplexity_override_fn=perplexity_override_fn,
         )
-        # Snapshot ONLY Stage-0-modified overlay tensors as detached CPU clones
-        # to serve as the Stage 1/2 Trust-Region and Verification Gate anchor.
         for t_name in report.tensors_modified:
             self._stage_modified_history["stage0_language_pruning"].add(t_name)
             tensor_val, from_ov = self.streamer.store.read_tensor(t_name)
@@ -499,6 +680,8 @@ class TwoStageCompilerPipeline:
                 self.stage0_reference_weights[t_name] = (
                     tensor_val.detach().to(device="cpu").clone()
                 )
+        self._ckpt_state.stage0_done = True
+        self._save_checkpoint("stage0_complete")
         return report
 
     def _compile_band_real_memit(
@@ -509,6 +692,8 @@ class TwoStageCompilerPipeline:
         segment: str,
         active_experts_map: Mapping[int, tuple[int, ...]],
         slot_cursor: int,
+        stage_max_relative_delta: float,
+        stage_reference_weights: Mapping[str, Any] | None,
     ) -> tuple[list[LayerCompileResult], int]:
         """Compile `items` jointly across `layer_band` via suffix autograd + normal equations."""
         assert self.target_solver is not None and self.hf_bridge is not None
@@ -539,6 +724,7 @@ class TwoStageCompilerPipeline:
 
         band_results: list[LayerCompileResult] = []
         total_in_band = len(valid_band)
+        ref_map = stage_reference_weights or {}
 
         for pos, layer_idx in enumerate(valid_band):
             remaining = total_in_band - pos
@@ -578,7 +764,8 @@ class TwoStageCompilerPipeline:
 
                 print(
                     f"[{stage}:{segment}] Phase 2: layer={layer_idx} ({pos + 1}/{total_in_band}) | "
-                    f"targets={len(param_weights)} | samples={len(solve_report.samples)}...",
+                    f"targets={len(param_weights)} | samples={len(solve_report.samples)} | "
+                    f"trust_cap={stage_max_relative_delta:.3f}...",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -586,9 +773,8 @@ class TwoStageCompilerPipeline:
                 dirty_set = set(self.streamer.store.dirty_tensor_names)
                 base_weights: dict[str, Any] = {}
                 for p_name, cur_w in param_weights.items():
-                    if p_name in self.stage0_reference_weights:
-                        # Anchor Stage 1/2 trust-region on post-Stage-0 pruned weights
-                        base_weights[p_name] = self.stage0_reference_weights[p_name]
+                    if p_name in ref_map:
+                        base_weights[p_name] = ref_map[p_name]
                     elif p_name not in dirty_set:
                         base_weights[p_name] = cur_w
                     else:
@@ -610,10 +796,10 @@ class TwoStageCompilerPipeline:
                     band_samples=solve_report.samples,
                     param_weights=param_weights,
                     step_scale=self.pipeline_config.update_config.step_scale,
-                    max_relative_delta=self.pipeline_config.update_config.max_relative_delta,
+                    max_relative_delta=stage_max_relative_delta,
                     running_diag_c0=self._running_diag_c0,
                     base_weights=base_weights,
-                    reference_weights=self.stage0_reference_weights or None,
+                    reference_weights=ref_map or None,
                 )
 
                 updates_to_commit: dict[str, Any] = {}
@@ -634,6 +820,10 @@ class TwoStageCompilerPipeline:
 
                 if unaligned_names:
                     lead_item = items[0]
+                    stage_upd_cfg = dc_replace(
+                        self.pipeline_config.update_config,
+                        max_relative_delta=stage_max_relative_delta,
+                    )
                     for p_name in unaligned_names:
                         if p_name not in param_weights:
                             continue
@@ -650,7 +840,7 @@ class TwoStageCompilerPipeline:
                             weight=weight,
                             keys=sol.keys,
                             values=sol.target_values,
-                            config=self.pipeline_config.update_config,
+                            config=stage_upd_cfg,
                         )
                         updates_to_commit[p_name] = updated_w
                         result.updated_tensors.append(
@@ -683,10 +873,32 @@ class TwoStageCompilerPipeline:
         stream_loader: Callable[..., Iterator[Any]] | None = None,
     ) -> StageReport:
         """Stage 1: Stream the ENTIRE pretrain corpus in exact order into `knowledge_layers`."""
+        if self._resumed_from_checkpoint and self._ckpt_state.stage1_done:
+            executed = self._ckpt_state.stage1_records_done > 0
+            return StageReport(
+                stage_name="stage1_precompile",
+                executed=executed,
+                skipped=not executed,
+                skip_reason=(
+                    None
+                    if executed
+                    else "Resumed from checkpoint (Stage 1 was previously skipped)."
+                ),
+                records_processed=self._ckpt_state.stage1_records_done,
+                tokens_processed=self._ckpt_state.stage1_tokens_processed,
+                macro_batches_processed=self._ckpt_state.stage1_batches_done,
+                layers_touched=list(self._ckpt_state.stage1_layers_touched),
+                tensors_modified=list(self._ckpt_state.stage1_tensor_names),
+                activation_mode="real_hf_forward" if self.use_real_activations else "synthetic_dev",
+                resumed_from_records=self._ckpt_state.stage1_records_done,
+            )
+
         effective_source = (
             self.config.hf_pretrain_repo if source_override is None else source_override
         ).strip()
         if not effective_source:
+            self._ckpt_state.stage1_done = True
+            self._save_checkpoint("stage1_autoskip")
             return StageReport(
                 stage_name="stage1_precompile",
                 executed=False,
@@ -694,28 +906,44 @@ class TwoStageCompilerPipeline:
                 skip_reason="HF_PRETRAIN_REPO is empty; auto-skipped cleanly.",
             )
 
+        skip_records = (
+            self._ckpt_state.stage1_records_done
+            if self._resumed_from_checkpoint
+            else 0
+        )
+
         stream_stats = DatasetStreamStats(stage="pretrain", source=effective_source)
         compile_stats = DatasetCompileStats(
             stage="pretrain",
             is_thinking_model=self.profile.thinking.is_thinking_model,
         )
+        raw_iter = stream_pretrain_dataset(
+            self.config,
+            source_override=effective_source,
+            max_records=self.pipeline_config.max_pretrain_records,
+            stats=stream_stats,
+            stream_loader=stream_loader,
+        )
+        if skip_records > 0:
+            raw_iter = islice(raw_iter, skip_records, None)
+
         compiled_iter = self.dataset_compiler.compile_pretrain_stream(
-            stream_pretrain_dataset(
-                self.config,
-                source_override=effective_source,
-                max_records=self.pipeline_config.max_pretrain_records,
-                stats=stream_stats,
-                stream_loader=stream_loader,
-            ),
+            raw_iter,
             stats=compile_stats,
         )
         knowledge_layers = list(self.profile.topology.zones.knowledge_layers)
 
         report = StageReport(
             stage_name="stage1_precompile",
-            executed=False,
+            executed=(skip_records > 0),
             skipped=False,
+            records_processed=skip_records,
+            tokens_processed=self._ckpt_state.stage1_tokens_processed if skip_records > 0 else 0,
+            macro_batches_processed=self._ckpt_state.stage1_batches_done if skip_records > 0 else 0,
+            layers_touched=list(self._ckpt_state.stage1_layers_touched) if skip_records > 0 else [],
+            tensors_modified=list(self._ckpt_state.stage1_tensor_names) if skip_records > 0 else [],
             activation_mode="real_hf_forward" if self.use_real_activations else "synthetic_dev",
+            resumed_from_records=skip_records,
         )
 
         if self.use_real_activations:
@@ -724,40 +952,65 @@ class TwoStageCompilerPipeline:
             if isinstance(eos_val, list) and eos_val:
                 eos_val = eos_val[0]
             solve_cfg = self.pipeline_config.target_solve_config
-            chunk_iter = _iter_pretrain_chunks(
-                sample_iter=compiled_iter,
-                max_tokens=solve_cfg.max_tokens,
-                stride=solve_cfg.chunk_stride,
-                eos_token_id=eos_val if isinstance(eos_val, int) else None,
-            )
             slot_cursor = 0
-            for mb_idx, macro_chunks in enumerate(
-                _iter_macro_batches(chunk_iter, solve_cfg.macro_batch_size),
-                start=1,
-            ):
+            chunk_cursor = self._ckpt_state.stage1_batches_done * solve_cfg.macro_batch_size
+
+            for mb_records in _iter_macro_batches(compiled_iter, solve_cfg.macro_batch_size):
+                batch_chunks = list(
+                    _iter_pretrain_chunks(
+                        sample_iter=iter(mb_records),
+                        max_tokens=solve_cfg.max_tokens,
+                        stride=solve_cfg.chunk_stride,
+                        eos_token_id=eos_val if isinstance(eos_val, int) else None,
+                        chunk_idx_offset=chunk_cursor,
+                    )
+                )
+                chunk_cursor += len(batch_chunks)
+                batch_tokens = sum(len(s.token_ids) for s in mb_records)
+                self._ckpt_state.stage1_records_done += len(mb_records)
+                self._ckpt_state.stage1_tokens_processed += batch_tokens
+
+                if not batch_chunks:
+                    continue
+
                 report.executed = True
-                report.macro_batches_processed = mb_idx
-                trace_tokens = _aggregate_tokens([c.token_ids for c in macro_chunks], cap=256)
-                active_experts_map, preserved_ratio = self._trace_moe_if_needed(
-                    target_layers=knowledge_layers,
-                    token_ids=trace_tokens,
-                )
-                report.moe_preserved_expert_ratio = preserved_ratio
-                layer_results, slot_cursor = self._compile_band_real_memit(
-                    layer_band=knowledge_layers,
-                    items=macro_chunks,
-                    stage="stage1_precompile",
-                    segment="pretrain",
-                    active_experts_map=active_experts_map,
-                    slot_cursor=slot_cursor,
-                )
-                for res in layer_results:
-                    report.layer_results.append(res)
-                    if res.modified_count > 0:
-                        report.layers_touched.append(res.layer_index)
-                        for m in res.updated_tensors:
-                            report.tensors_modified.append(m.tensor_name)
-                            self._stage_modified_history["stage1_precompile"].add(m.tensor_name)
+                self._ckpt_state.stage1_batches_done += 1
+                report.macro_batches_processed = self._ckpt_state.stage1_batches_done
+
+                for sub_chunks in _iter_macro_batches(iter(batch_chunks), solve_cfg.macro_batch_size):
+                    trace_tokens = _aggregate_tokens([c.token_ids for c in sub_chunks], cap=256)
+                    active_experts_map, preserved_ratio = self._trace_moe_if_needed(
+                        target_layers=knowledge_layers,
+                        token_ids=trace_tokens,
+                    )
+                    report.moe_preserved_expert_ratio = preserved_ratio
+                    layer_results, slot_cursor = self._compile_band_real_memit(
+                        layer_band=knowledge_layers,
+                        items=sub_chunks,
+                        stage="stage1_precompile",
+                        segment="pretrain",
+                        active_experts_map=active_experts_map,
+                        slot_cursor=slot_cursor,
+                        stage_max_relative_delta=self.stage1_max_relative_delta,
+                        stage_reference_weights=self.stage0_reference_weights,
+                    )
+                    for res in layer_results:
+                        report.layer_results.append(res)
+                        if res.modified_count > 0:
+                            report.layers_touched.append(res.layer_index)
+                            if res.layer_index not in self._ckpt_state.stage1_layers_touched:
+                                self._ckpt_state.stage1_layers_touched.append(res.layer_index)
+                            for m in res.updated_tensors:
+                                report.tensors_modified.append(m.tensor_name)
+                                self._stage_modified_history["stage1_precompile"].add(m.tensor_name)
+
+                if (
+                    self.checkpoint_every_batches > 0
+                    and (self._ckpt_state.stage1_batches_done % self.checkpoint_every_batches == 0)
+                ):
+                    self._save_checkpoint(
+                        f"stage1_batch_{self._ckpt_state.stage1_batches_done}"
+                    )
         else:
             trace_tokens: list[int] = []
             for sample in compiled_iter:
@@ -766,7 +1019,10 @@ class TwoStageCompilerPipeline:
                     trace_tokens.extend(int(t) for t in sample.token_ids[:need])
             if compile_stats.records_compiled > 0:
                 report.executed = True
-                report.macro_batches_processed = 1
+                self._ckpt_state.stage1_records_done += compile_stats.records_compiled
+                self._ckpt_state.stage1_tokens_processed += compile_stats.total_tokens
+                self._ckpt_state.stage1_batches_done += 1
+                report.macro_batches_processed = self._ckpt_state.stage1_batches_done
                 active_experts_map, preserved_ratio = self._trace_moe_if_needed(
                     target_layers=knowledge_layers,
                     token_ids=trace_tokens,
@@ -787,20 +1043,31 @@ class TwoStageCompilerPipeline:
                     report.layer_results.append(res)
                     if res.modified_count > 0:
                         report.layers_touched.append(layer_idx)
+                        if layer_idx not in self._ckpt_state.stage1_layers_touched:
+                            self._ckpt_state.stage1_layers_touched.append(layer_idx)
                         for m in res.updated_tensors:
                             report.tensors_modified.append(m.tensor_name)
                             self._stage_modified_history["stage1_precompile"].add(m.tensor_name)
 
-        report.records_processed = compile_stats.records_compiled
-        report.tokens_processed = compile_stats.total_tokens
+        report.records_processed = skip_records + compile_stats.records_compiled
+        report.tokens_processed = (
+            self._ckpt_state.stage1_tokens_processed
+            if self.use_real_activations or skip_records > 0
+            else compile_stats.total_tokens
+        )
+
+        # Snapshot Stage-1-modified tensors so Stage 2 gets a fresh trust-region on top of Stage 1
+        self._snapshot_stage1_reference_weights()
+        self._ckpt_state.stage1_done = True
+        self._save_checkpoint("stage1_complete")
 
         _s1_stream = (
             stream_stats.to_dict() if hasattr(stream_stats, "to_dict") else vars(stream_stats)
         )
         print(
             f"[stage1_precompile] dataset_diagnostics: stream={_s1_stream} | "
-            f"compiled_records={compile_stats.records_compiled} | "
-            f"total_tokens={compile_stats.total_tokens} | "
+            f"compiled_records={report.records_processed} | "
+            f"total_tokens={report.tokens_processed} | "
             f"macro_batches={report.macro_batches_processed}",
             file=sys.stderr,
             flush=True,
@@ -817,11 +1084,35 @@ class TwoStageCompilerPipeline:
         source_override: str | None = None,
         stream_loader: Callable[..., Iterator[Any]] | None = None,
     ) -> StageReport:
-        """Stage 2: Stream ALL exact-schema finetune records in exact order in constant-RAM macro-batches."""
+        """Stage 2: Stream ALL exact-schema finetune records in exact order with ZERO token truncation."""
+        if self._resumed_from_checkpoint and self._ckpt_state.stage2_done:
+            executed = self._ckpt_state.stage2_records_done > 0
+            return StageReport(
+                stage_name="stage2_finecompile",
+                executed=executed,
+                skipped=not executed,
+                skip_reason=(
+                    None
+                    if executed
+                    else "Resumed from checkpoint (Stage 2 was previously skipped)."
+                ),
+                records_processed=self._ckpt_state.stage2_records_done,
+                tokens_processed=self._ckpt_state.stage2_tokens_processed,
+                thinking_records_kept=self._ckpt_state.stage2_thinking_kept,
+                thinking_records_dropped=self._ckpt_state.stage2_thinking_dropped,
+                macro_batches_processed=self._ckpt_state.stage2_batches_done,
+                layers_touched=list(self._ckpt_state.stage2_layers_touched),
+                tensors_modified=list(self._ckpt_state.stage2_tensor_names),
+                activation_mode="real_hf_forward" if self.use_real_activations else "synthetic_dev",
+                resumed_from_records=self._ckpt_state.stage2_records_done,
+            )
+
         effective_source = (
             self.config.hf_finetune_repo if source_override is None else source_override
         ).strip()
         if not effective_source:
+            self._ckpt_state.stage2_done = True
+            self._save_checkpoint("stage2_empty")
             return StageReport(
                 stage_name="stage2_finecompile",
                 executed=False,
@@ -829,20 +1120,30 @@ class TwoStageCompilerPipeline:
                 skip_reason="HF_FINETUNE_REPO is empty.",
             )
 
+        skip_records = (
+            self._ckpt_state.stage2_records_done
+            if self._resumed_from_checkpoint
+            else 0
+        )
+
         stream_stats = DatasetStreamStats(stage="finetune", source=effective_source)
         compile_stats = DatasetCompileStats(
             stage="finetune",
             is_thinking_model=self.profile.thinking.is_thinking_model,
         )
+        raw_iter = stream_finetune_dataset(
+            self.config,
+            source_override=effective_source,
+            max_records=self.pipeline_config.max_finetune_records,
+            strict_schema=self.pipeline_config.strict_finetune_schema,
+            stats=stream_stats,
+            stream_loader=stream_loader,
+        )
+        if skip_records > 0:
+            raw_iter = islice(raw_iter, skip_records, None)
+
         compiled_iter = self.dataset_compiler.compile_finetune_stream(
-            stream_finetune_dataset(
-                self.config,
-                source_override=effective_source,
-                max_records=self.pipeline_config.max_finetune_records,
-                strict_schema=self.pipeline_config.strict_finetune_schema,
-                stats=stream_stats,
-                stream_loader=stream_loader,
-            ),
+            raw_iter,
             stats=compile_stats,
         )
 
@@ -855,25 +1156,34 @@ class TwoStageCompilerPipeline:
         )
         style_layers = list(zones.conversation_style_layers)
         all_target_layers = sorted(set(knowledge_layers) | set(thinking_layers) | set(style_layers))
+        stage2_anchor_refs = self.post_stage1_reference_weights
 
         report = StageReport(
             stage_name="stage2_finecompile",
-            executed=False,
+            executed=(skip_records > 0),
             skipped=False,
+            records_processed=skip_records,
+            tokens_processed=self._ckpt_state.stage2_tokens_processed if skip_records > 0 else 0,
+            thinking_records_kept=self._ckpt_state.stage2_thinking_kept if skip_records > 0 else 0,
+            thinking_records_dropped=self._ckpt_state.stage2_thinking_dropped if skip_records > 0 else 0,
+            macro_batches_processed=self._ckpt_state.stage2_batches_done if skip_records > 0 else 0,
+            layers_touched=list(self._ckpt_state.stage2_layers_touched) if skip_records > 0 else [],
+            tensors_modified=list(self._ckpt_state.stage2_tensor_names) if skip_records > 0 else [],
             activation_mode="real_hf_forward" if self.use_real_activations else "synthetic_dev",
+            resumed_from_records=skip_records,
         )
 
         if self.use_real_activations:
             solve_cfg = self.pipeline_config.target_solve_config
-            max_tok = solve_cfg.max_tokens
             slot_cursor = 0
+            prev_kept = self._ckpt_state.stage2_thinking_kept if skip_records > 0 else 0
+            prev_dropped = self._ckpt_state.stage2_thinking_dropped if skip_records > 0 else 0
 
-            for mb_idx, macro_samples in enumerate(
-                _iter_macro_batches(compiled_iter, solve_cfg.macro_batch_size),
-                start=1,
-            ):
+            for macro_samples in _iter_macro_batches(compiled_iter, solve_cfg.macro_batch_size):
                 report.executed = True
-                report.macro_batches_processed = mb_idx
+                self._ckpt_state.stage2_batches_done += 1
+                report.macro_batches_processed = self._ckpt_state.stage2_batches_done
+
                 trace_tokens = _aggregate_tokens([s.token_ids for s in macro_samples], cap=256)
                 active_experts_map, preserved_ratio = self._trace_moe_if_needed(
                     target_layers=all_target_layers,
@@ -889,7 +1199,6 @@ class TwoStageCompilerPipeline:
                 knowledge_items = _build_finetune_training_items(
                     macro_samples,
                     target_mode=know_mode,
-                    max_tokens=max_tok,
                 )
                 if knowledge_items and knowledge_layers:
                     res_list, slot_cursor = self._compile_band_real_memit(
@@ -899,11 +1208,15 @@ class TwoStageCompilerPipeline:
                         segment="knowledge",
                         active_experts_map=active_experts_map,
                         slot_cursor=slot_cursor,
+                        stage_max_relative_delta=self.stage2_max_relative_delta,
+                        stage_reference_weights=stage2_anchor_refs,
                     )
                     for res in res_list:
                         report.layer_results.append(res)
                         if res.modified_count > 0:
                             report.layers_touched.append(res.layer_index)
+                            if res.layer_index not in self._ckpt_state.stage2_layers_touched:
+                                self._ckpt_state.stage2_layers_touched.append(res.layer_index)
                             for m in res.updated_tensors:
                                 report.tensors_modified.append(m.tensor_name)
                                 self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
@@ -912,7 +1225,6 @@ class TwoStageCompilerPipeline:
                     thinking_items = _build_finetune_training_items(
                         macro_samples,
                         target_mode="thinking",
-                        max_tokens=max_tok,
                     )
                     if thinking_items:
                         res_list, slot_cursor = self._compile_band_real_memit(
@@ -922,11 +1234,15 @@ class TwoStageCompilerPipeline:
                             segment="thinking",
                             active_experts_map=active_experts_map,
                             slot_cursor=slot_cursor,
+                            stage_max_relative_delta=self.stage2_max_relative_delta,
+                            stage_reference_weights=stage2_anchor_refs,
                         )
                         for res in res_list:
                             report.layer_results.append(res)
                             if res.modified_count > 0:
                                 report.layers_touched.append(res.layer_index)
+                                if res.layer_index not in self._ckpt_state.stage2_layers_touched:
+                                    self._ckpt_state.stage2_layers_touched.append(res.layer_index)
                                 for m in res.updated_tensors:
                                     report.tensors_modified.append(m.tensor_name)
                                     self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
@@ -934,7 +1250,6 @@ class TwoStageCompilerPipeline:
                 assistant_items = _build_finetune_training_items(
                     macro_samples,
                     target_mode="assistant",
-                    max_tokens=max_tok,
                 )
                 if assistant_items and style_layers:
                     res_list, slot_cursor = self._compile_band_real_memit(
@@ -944,14 +1259,32 @@ class TwoStageCompilerPipeline:
                         segment="assistant",
                         active_experts_map=active_experts_map,
                         slot_cursor=slot_cursor,
+                        stage_max_relative_delta=self.stage2_max_relative_delta,
+                        stage_reference_weights=stage2_anchor_refs,
                     )
                     for res in res_list:
                         report.layer_results.append(res)
                         if res.modified_count > 0:
                             report.layers_touched.append(res.layer_index)
+                            if res.layer_index not in self._ckpt_state.stage2_layers_touched:
+                                self._ckpt_state.stage2_layers_touched.append(res.layer_index)
                             for m in res.updated_tensors:
                                 report.tensors_modified.append(m.tensor_name)
                                 self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
+
+                batch_tokens = sum(len(s.token_ids) for s in macro_samples)
+                self._ckpt_state.stage2_records_done += len(macro_samples)
+                self._ckpt_state.stage2_tokens_processed += batch_tokens
+                self._ckpt_state.stage2_thinking_kept = prev_kept + compile_stats.thinking_records_kept
+                self._ckpt_state.stage2_thinking_dropped = prev_dropped + compile_stats.thinking_records_dropped
+
+                if (
+                    self.checkpoint_every_batches > 0
+                    and (self._ckpt_state.stage2_batches_done % self.checkpoint_every_batches == 0)
+                ):
+                    self._save_checkpoint(
+                        f"stage2_batch_{self._ckpt_state.stage2_batches_done}"
+                    )
 
                 del macro_samples
                 gc.collect()
@@ -976,7 +1309,12 @@ class TwoStageCompilerPipeline:
 
             if compile_stats.records_compiled > 0:
                 report.executed = True
-                report.macro_batches_processed = 1
+                self._ckpt_state.stage2_records_done += compile_stats.records_compiled
+                self._ckpt_state.stage2_tokens_processed += compile_stats.total_tokens
+                self._ckpt_state.stage2_thinking_kept += compile_stats.thinking_records_kept
+                self._ckpt_state.stage2_thinking_dropped += compile_stats.thinking_records_dropped
+                self._ckpt_state.stage2_batches_done += 1
+                report.macro_batches_processed = self._ckpt_state.stage2_batches_done
                 active_experts_map, preserved_ratio = self._trace_moe_if_needed(
                     target_layers=all_target_layers,
                     token_ids=trace_tokens,
@@ -1009,25 +1347,42 @@ class TwoStageCompilerPipeline:
                         report.layer_results.append(res)
                         if res.modified_count > 0:
                             report.layers_touched.append(layer_idx)
+                            if layer_idx not in self._ckpt_state.stage2_layers_touched:
+                                self._ckpt_state.stage2_layers_touched.append(layer_idx)
                             for m in res.updated_tensors:
                                 report.tensors_modified.append(m.tensor_name)
                                 self._stage_modified_history["stage2_finecompile"].add(m.tensor_name)
 
-        report.records_processed = compile_stats.records_compiled
-        report.tokens_processed = compile_stats.total_tokens
-        report.thinking_records_kept = compile_stats.thinking_records_kept
-        report.thinking_records_dropped = compile_stats.thinking_records_dropped
+        report.records_processed = skip_records + compile_stats.records_compiled
+        report.tokens_processed = (
+            self._ckpt_state.stage2_tokens_processed
+            if self.use_real_activations or skip_records > 0
+            else compile_stats.total_tokens
+        )
+        report.thinking_records_kept = (
+            self._ckpt_state.stage2_thinking_kept
+            if self.use_real_activations or skip_records > 0
+            else compile_stats.thinking_records_kept
+        )
+        report.thinking_records_dropped = (
+            self._ckpt_state.stage2_thinking_dropped
+            if self.use_real_activations or skip_records > 0
+            else compile_stats.thinking_records_dropped
+        )
+
+        self._ckpt_state.stage2_done = True
+        self._save_checkpoint("stage2_complete")
 
         _s2_stream = (
             stream_stats.to_dict() if hasattr(stream_stats, "to_dict") else vars(stream_stats)
         )
         print(
             f"[stage2_finecompile] dataset_diagnostics: stream={_s2_stream} | "
-            f"compiled_records={compile_stats.records_compiled} | "
-            f"total_tokens={compile_stats.total_tokens} | "
+            f"compiled_records={report.records_processed} | "
+            f"total_tokens={report.tokens_processed} | "
             f"macro_batches={report.macro_batches_processed} | "
-            f"think_kept={compile_stats.thinking_records_kept} | "
-            f"think_dropped={compile_stats.thinking_records_dropped}",
+            f"think_kept={report.thinking_records_kept} | "
+            f"think_dropped={report.thinking_records_dropped}",
             file=sys.stderr,
             flush=True,
         )
@@ -1077,6 +1432,8 @@ class TwoStageCompilerPipeline:
             self._stage_modified_history[stage_name].clear()
         if stage_name == "stage0_language_pruning":
             self.stage0_reference_weights.clear()
+        if stage_name == "stage1_precompile":
+            self.stage1_reference_weights.clear()
         if self.hf_bridge is not None:
             if hasattr(self.hf_bridge, "sync_overlay_weights"):
                 self.hf_bridge.sync_overlay_weights(self.streamer.store)
@@ -1092,6 +1449,7 @@ class TwoStageCompilerPipeline:
             bucket.clear()
         self._running_diag_c0.clear()
         self.stage0_reference_weights.clear()
+        self.stage1_reference_weights.clear()
         if self.hf_bridge is not None:
             self.hf_bridge.restore_base_weights()
         return removed
@@ -1105,6 +1463,8 @@ class TwoStageCompilerPipeline:
         stage0_perplexity_override_fn: Callable[[int | None], float] | None = None,
     ) -> TwoStageCompilationReport:
         """Execute Stage 0 (Language Pruning), Stage 1 (or auto-skip), and Stage 2."""
+        self._maybe_restore_checkpoint()
+
         stage0_report = self.run_stage0_language_pruning(
             perplexity_override_fn=stage0_perplexity_override_fn,
         )
@@ -1125,8 +1485,12 @@ class TwoStageCompilerPipeline:
             stage1=stage1_report,
             stage2=stage2_report,
             stage0_reference_weights=dict(self.stage0_reference_weights),
+            stage1_reference_weights=dict(self.stage1_reference_weights),
+            final_reference_weights=dict(self.final_reference_weights),
             all_modified_tensors=all_modified,
             peak_resident_bytes=self.streamer.memory_pool.stats.peak_resident_bytes,
             final_resident_bytes=self.streamer.memory_pool.stats.current_resident_bytes,
             used_real_activations=self.use_real_activations,
+            resumed_from_checkpoint=self._resumed_from_checkpoint,
+            checkpoints_saved=self._checkpoints_saved,
         )
