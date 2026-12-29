@@ -1060,5 +1060,333 @@ class TestV32ProductionHardening(unittest.TestCase):
                     )
 
 
+    def test_hotfix3_diagonal_fallback_no_indim_overshoot(self) -> None:
+        """Verify max_exact_in_dim >= 16384 and coherence-calibrated diagonal fallback has zero in_dim overshoot."""
+        default_cfg = TargetValueSolveConfig()
+        self.assertGreaterEqual(default_cfg.max_exact_in_dim, 16384)
+        self.assertLessEqual(11008, default_cfg.max_exact_in_dim)  # SmolLM3-3B down_proj
+        self.assertLessEqual(14336, default_cfg.max_exact_in_dim)  # Llama-3-8B / Mistral-7B
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = Path(tmpdir) / "tiny_qwen2_wide"
+            torch.manual_seed(307)
+            wide_cfg = Qwen2Config(
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=128,
+                num_hidden_layers=3,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+            )
+            Qwen2ForCausalLM(wide_cfg).save_pretrained(model_dir, safe_serialization=True)
+
+            p_name = "model.layers.1.mlp.down_proj.weight"
+            with HFForwardBridge(model_dir, execution_tier="cpu_resident", model_dtype="fp32") as br:
+                # Force exact_mode=False on in_dim=128 via max_exact_in_dim=4
+                diag_solver = TargetValueSolver(
+                    br,
+                    config=TargetValueSolveConfig(
+                        max_exact_in_dim=4,
+                        ridge_lambda=0.50,
+                        preserve_alpha=2.0,
+                        prev_macro_preserve_alpha=1.0,
+                    ),
+                )
+                down_mod = br.model.model.layers[1].mlp.down_proj
+                layer_mod = br.model.model.layers[1]
+                orig_w = down_mod.weight.detach().cpu().clone()
+                self.assertEqual(int(orig_w.shape[1]), 128)
+
+                def _capture_keys_and_h(seq: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
+                    cap: dict[str, torch.Tensor] = {}
+                    h1 = down_mod.register_forward_hook(
+                        lambda _m, inp, _o: cap.__setitem__("x", inp[0].detach().cpu().float()[0])
+                    )
+                    h2 = layer_mod.register_forward_hook(
+                        lambda _m, _i, out: cap.__setitem__(
+                            "h", (out[0] if isinstance(out, tuple) else out).detach().cpu().float()[0]
+                        )
+                    )
+                    try:
+                        with torch.no_grad():
+                            ids_t = torch.tensor([list(seq)], dtype=torch.long)
+                            _ = br.model.base_model(input_ids=ids_t, use_cache=False)
+                    finally:
+                        h1.remove()
+                        h2.remove()
+                    return cap["x"], cap["h"]
+
+                # Regime A: Correlated / collinear repeated keys (old formula blows up by ~in_dim=128x)
+                seq_col = tuple([7] * 12)
+                x_col, h_col = _capture_keys_and_h(seq_col)
+                loss_pos_col = tuple(range(2, 11))
+                torch.manual_seed(11)
+                r_vec = torch.randn((1, 32), dtype=torch.float32)
+                r_col = r_vec.expand(len(loss_pos_col), 32).clone()
+                sample_col = tvs_mod.TargetBandSample(
+                    sample_id="collinear-0",
+                    token_ids=seq_col,
+                    loss_positions=loss_pos_col,
+                    preserve_positions=(0, 1),
+                    target_hidden=h_col[list(loss_pos_col)] + r_col,
+                    initial_loss=3.0,
+                    final_loss=1.0,
+                )
+                solved_col, _ = diag_solver.accumulate_and_solve_layer(
+                    layer_index=1,
+                    target_layer_index=1,
+                    remaining_layers=1,
+                    band_samples=[sample_col, sample_col, sample_col],
+                    param_weights={p_name: orig_w},
+                    step_scale=1.0,
+                    max_relative_delta=50.0,  # Unclipped to verify raw diagonal solver math
+                )
+                self.assertEqual(len(solved_col), 1)
+                dw_col = solved_col[0].updated_weight.float() - orig_w.float()
+                self.assertTrue(bool(torch.isfinite(dw_col).all().item()))
+                self.assertTrue(bool(torch.isfinite(torch.tensor(solved_col[0].relative_delta_norm)).item()))
+                for idx_i, pos in enumerate(loss_pos_col):
+                    k_t = x_col[pos]
+                    r_t = r_col[idx_i]
+                    pred_norm = float(torch.linalg.norm(dw_col @ k_t).item())
+                    r_norm = float(torch.linalg.norm(r_t).item())
+                    self.assertLessEqual(pred_norm, 2.5 * r_norm)
+
+                # Regime B: Multi-token diverse / random keys
+                diverse_samples = []
+                diverse_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+                torch.manual_seed(29)
+                for s_i in range(6):
+                    seq_div = tuple(((s_i * 13 + j * 7 + 3) % 58) + 2 for j in range(16))
+                    x_div, h_div = _capture_keys_and_h(seq_div)
+                    l_pos = tuple(range(4, 15))
+                    p_pos = tuple(range(0, 4))
+                    h_scale = max(0.05, float(torch.linalg.norm(h_div[list(l_pos)], dim=-1).mean().item()))
+                    r_div = torch.randn((len(l_pos), 32), dtype=torch.float32) * (0.05 * h_scale)
+                    diverse_samples.append(
+                        tvs_mod.TargetBandSample(
+                            sample_id=f"diverse-{s_i}",
+                            token_ids=seq_div,
+                            loss_positions=l_pos,
+                            preserve_positions=p_pos,
+                            target_hidden=h_div[list(l_pos)] + r_div,
+                            initial_loss=3.0,
+                            final_loss=1.0,
+                        )
+                    )
+                    for idx_i, pos in enumerate(l_pos):
+                        diverse_pairs.append((x_div[pos], r_div[idx_i]))
+
+                solved_div, _ = diag_solver.accumulate_and_solve_layer(
+                    layer_index=1,
+                    target_layer_index=1,
+                    remaining_layers=1,
+                    band_samples=diverse_samples,
+                    param_weights={p_name: orig_w},
+                    step_scale=1.0,
+                    max_relative_delta=50.0,
+                )
+                self.assertEqual(len(solved_div), 1)
+                dw_div = solved_div[0].updated_weight.float() - orig_w.float()
+                self.assertTrue(bool(torch.isfinite(dw_div).all().item()))
+                self.assertLess(solved_div[0].relative_delta_norm, 5.0)
+                ratios = [
+                    float(torch.linalg.norm(dw_div @ k_t).item())
+                    / max(float(torch.linalg.norm(r_t).item()), 1e-6)
+                    for k_t, r_t in diverse_pairs
+                ]
+                self.assertLessEqual(max(ratios), 2.5)
+
+    def test_hotfix3_base_c0_seeding_protects_stage1_batch1(self) -> None:
+        """Verify seed_base_preservation_c0 seeds finite positive float32 C_0 without overwriting resume state."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model_dir = Path(tmpdir) / "tiny_qwen2_c0"
+            _create_tiny_qwen2(model_dir, seed=53, num_layers=4)
+
+            with HFForwardBridge(model_dir, execution_tier="cpu_resident", model_dtype="fp32") as br:
+                solver = TargetValueSolver(br)
+                named_params = dict(br.model.named_parameters())
+                running_c0: dict[str, torch.Tensor] = {}
+
+                seeded = solver.seed_base_preservation_c0(
+                    layer_indices=[1, 2],
+                    running_diag_c0=running_c0,
+                )
+                self.assertGreaterEqual(seeded, 4)
+
+                expected_keys = (
+                    "model.layers.1.mlp.down_proj.weight",
+                    "model.layers.1.self_attn.o_proj.weight",
+                    "model.layers.2.mlp.down_proj.weight",
+                    "model.layers.2.self_attn.o_proj.weight",
+                )
+                for p_name in expected_keys:
+                    self.assertIn(p_name, running_c0)
+                    vec = running_c0[p_name]
+                    self.assertEqual(vec.dtype, torch.float32)
+                    self.assertEqual(vec.device.type, "cpu")
+                    self.assertEqual(tuple(vec.shape), (int(named_params[p_name].shape[1]),))
+                    self.assertTrue(bool(torch.isfinite(vec).all().item()))
+                    self.assertTrue(bool((vec > 0.0).all().item()))
+
+                # Resume preservation: existing entries MUST NOT be overwritten
+                sentinel_key = "model.layers.1.mlp.down_proj.weight"
+                missing_key = "model.layers.2.mlp.down_proj.weight"
+                sentinel = torch.full_like(running_c0[sentinel_key], 777.25)
+                running_c0[sentinel_key] = sentinel.clone()
+                del running_c0[missing_key]
+
+                reseeded = solver.seed_base_preservation_c0(
+                    layer_indices=[1, 2],
+                    running_diag_c0=running_c0,
+                )
+                self.assertEqual(reseeded, 1)
+                self.assertTrue(torch.equal(running_c0[sentinel_key], sentinel))
+                self.assertIn(missing_key, running_c0)
+                self.assertTrue(bool((running_c0[missing_key] > 0.0).all().item()))
+
+    def test_hotfix3_stage1_chunk_driven_macro_batching_and_resume_parity(self) -> None:
+        """Verify Stage 1 packs 200 short lines into <=4 chunk macro-batches with exact resume parity."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            model_dir = tmp / "tiny_qwen2_s1"
+            _create_tiny_qwen2(model_dir, seed=67, num_layers=4)
+
+            pretrain_file = tmp / "short_200.jsonl"
+            pretrain_file.write_text(
+                "\n".join(
+                    json.dumps(
+                        {"text": f"Fact {i}: fast clean weights."}
+                    )
+                    for i in range(200)
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            cfg = load_config(
+                env_file=".env.example",
+                environ={
+                    "BASE_MODEL_ID": str(model_dir),
+                    "HF_PRETRAIN_REPO": str(pretrain_file),
+                    "HF_FINETUNE_REPO": "",
+                    "ENABLE_LANGUAGE_PRUNING": "false",
+                    "STAGE1_MAX_RELATIVE_DELTA": "0.05",
+                    "CHECKPOINT_EVERY_BATCHES": "1",
+                },
+            )
+            dev_prof = probe_device(config=cfg)
+            manifest = build_model_manifest(model_dir, source=str(model_dir))
+            solve_cfg = TargetValueSolveConfig(
+                steps=2,
+                min_steps=1,
+                batch_size=4,
+                macro_batch_size=16,
+                max_tokens=64,
+                chunk_stride=48,
+            )
+
+            # 1. Uninterrupted Stage 1 run
+            with HFForwardBridge(model_dir, execution_tier="cpu_resident", model_dtype="fp32") as br_full:
+                prof = scan_model(manifest, hf_bridge=br_full)
+                with LayerStreamer(manifest, prof, DoubleBufferPool(dev_prof)) as st_full:
+                    pipe_full = TwoStageCompilerPipeline(
+                        config=cfg,
+                        profile=prof,
+                        streamer=st_full,
+                        pipeline_config=PipelineConfig(
+                            target_solve_config=solve_cfg,
+                            language_pruning_config=LanguagePruningConfig(enabled=False),
+                            stage1_max_relative_delta=0.05,
+                        ),
+                        hf_bridge=br_full,
+                    )
+                    rep_full = pipe_full.run_stage1_precompile()
+                    self.assertTrue(rep_full.executed)
+                    self.assertEqual(rep_full.records_processed, 200)
+                    self.assertGreater(rep_full.tokens_processed, 0)
+                    # Old raw-line batching produced ceil(200/16)=13 batches; chunk-driven packs into <=4!
+                    self.assertLessEqual(rep_full.macro_batches_processed, 4)
+                    self.assertGreater(len(pipe_full._running_diag_c0), 0)
+                    ref_tokens = rep_full.tokens_processed
+                    ref_batches = rep_full.macro_batches_processed
+                    ref_overlay = {
+                        k: st_full.store.read_tensor(k)[0].detach().cpu().clone()
+                        for k in st_full.store.dirty_tensor_names
+                    }
+
+            # 2. Crash right after Stage 1 macro-batch 1 and resume cleanly
+            ckpt_dir = tmp / "s1_ckpts"
+            with HFForwardBridge(model_dir, execution_tier="cpu_resident", model_dtype="fp32") as br_crash:
+                prof = scan_model(manifest, hf_bridge=br_crash)
+                with LayerStreamer(manifest, prof, DoubleBufferPool(dev_prof)) as st_crash:
+                    mgr_crash = CheckpointManager(ckpt_dir, model_id=prof.model_source)
+                    pipe_crash = TwoStageCompilerPipeline(
+                        config=cfg,
+                        profile=prof,
+                        streamer=st_crash,
+                        pipeline_config=PipelineConfig(
+                            target_solve_config=solve_cfg,
+                            language_pruning_config=LanguagePruningConfig(enabled=False),
+                            stage1_max_relative_delta=0.05,
+                            checkpoint_every_batches=1,
+                        ),
+                        hf_bridge=br_crash,
+                        checkpoint_manager=mgr_crash,
+                    )
+                    orig_save = pipe_crash._save_checkpoint
+
+                    def _crash_after_b1(reason: str) -> None:
+                        orig_save(reason)
+                        if reason == "stage1_batch_1":
+                            raise RuntimeError("Simulated Stage 1 mid-run crash")
+
+                    pipe_crash._save_checkpoint = _crash_after_b1
+                    with self.assertRaisesRegex(RuntimeError, "Simulated Stage 1 mid-run crash"):
+                        pipe_crash.run_stage1_precompile()
+
+            mid_loaded = CheckpointManager(ckpt_dir, model_id=prof.model_source).load(
+                strict_model_match=False
+            )
+            self.assertIsNotNone(mid_loaded)
+            assert mid_loaded is not None
+            self.assertFalse(mid_loaded.state.stage1_done)
+            self.assertGreater(mid_loaded.state.stage1_records_done, 0)
+            self.assertLess(mid_loaded.state.stage1_records_done, 200)
+
+            with HFForwardBridge(model_dir, execution_tier="cpu_resident", model_dtype="fp32") as br_res:
+                prof = scan_model(manifest, hf_bridge=br_res)
+                with LayerStreamer(manifest, prof, DoubleBufferPool(dev_prof)) as st_res:
+                    mgr_res = CheckpointManager(ckpt_dir, model_id=prof.model_source)
+                    pipe_res = TwoStageCompilerPipeline(
+                        config=cfg,
+                        profile=prof,
+                        streamer=st_res,
+                        pipeline_config=PipelineConfig(
+                            target_solve_config=solve_cfg,
+                            language_pruning_config=LanguagePruningConfig(enabled=False),
+                            stage1_max_relative_delta=0.05,
+                            checkpoint_every_batches=1,
+                            resume_from_checkpoint=True,
+                        ),
+                        hf_bridge=br_res,
+                        checkpoint_manager=mgr_res,
+                    )
+                    self.assertTrue(pipe_res._maybe_restore_checkpoint())
+                    rep_res = pipe_res.run_stage1_precompile()
+                    self.assertTrue(rep_res.executed)
+                    self.assertEqual(rep_res.records_processed, 200)
+                    self.assertEqual(rep_res.tokens_processed, ref_tokens)
+                    self.assertEqual(rep_res.macro_batches_processed, ref_batches)
+                    self.assertEqual(
+                        sorted(st_res.store.dirty_tensor_names),
+                        sorted(ref_overlay.keys()),
+                    )
+                    for k, ref_t in ref_overlay.items():
+                        cur_t = st_res.store.read_tensor(k)[0].detach().cpu()
+                        diff = float((cur_t - ref_t).abs().max().item())
+                        self.assertLess(diff, 1e-5, f"Stage 1 resume mismatch on {k}: {diff}")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,24 @@ from runtime.hf_forward_bridge import HFBridgeError, HFForwardBridge, _find_rout
 
 _EXPERT_PARAM_RE = re.compile(r"^(.*?\.(?:experts|local_experts)\.(\d+))\.([^.]+)\.weight$")
 _FP16_SAFE_LIMIT = 58000.0
+_C0_SEED_PROJ_SUFFIXES: tuple[str, ...] = (
+    "down_proj.weight",
+    ".w2.weight",
+    "fc2.weight",
+    "c_proj.weight",
+    "o_proj.weight",
+    "out_proj.weight",
+)
+_DEFAULT_BASE_C0_PROBES: tuple[str, ...] = (
+    "The quick brown fox jumps over the lazy dog in a sunlit forest.",
+    "Photosynthesis converts sunlight, water, and carbon dioxide into glucose and oxygen.",
+    "भारत एक विशाल और विविधताओं से भरा देश है जहाँ कई भाषाएँ बोली जाती हैं।",
+    "विज्ञान और तकनीक ने आधुनिक जीवन को सरल और अधिक उपयोगी बना दिया है।",
+    "Yaar aaj ka weather kaafi accha hai, chalo evening mein chai peete hain.",
+    "Machine learning models ko train karne ke liye clean data aur sahi hyperparameters chahiye.",
+    "def fibonacci(n: int) -> int:\n    return n if n <= 1 else fibonacci(n - 1) + fibonacci(n - 2)",
+    "import torch\nx = torch.randn(4, 8)\ny = torch.nn.functional.softmax(x, dim=-1)",
+)
 
 
 class TargetValueSolveError(RuntimeError):
@@ -53,19 +71,19 @@ class TargetValueSolveConfig:
 
     steps: int = 16
     min_steps: int = 3
-    lr: float = 0.15
-    l2_reg: float = 1e-3
-    target_loss: float = 0.15
-    max_delta_norm_ratio: float = 0.85
+    lr: float = 0.06
+    l2_reg: float = 0.05
+    target_loss: float = 0.45
+    max_delta_norm_ratio: float = 0.25
     max_tokens: int = 512
     chunk_stride: int = 384
     batch_size: int = 4
     macro_batch_size: int = 128
     lm_head_chunk_tokens: int = 256
-    preserve_alpha: float = 0.15
-    prev_macro_preserve_alpha: float = 0.50
-    ridge_lambda: float = 0.05
-    max_exact_in_dim: int = 8192
+    preserve_alpha: float = 2.0
+    prev_macro_preserve_alpha: float = 1.0
+    ridge_lambda: float = 0.50
+    max_exact_in_dim: int = 16384
     enable_suffix_autograd: bool = True
     grad_checkpoint_seq_len: int = 1024
     max_grad_norm: float = 10.0
@@ -1250,6 +1268,133 @@ class TargetValueSolver:
             oom_retries=oom_retries,
         )
 
+    def seed_base_preservation_c0(
+        self,
+        layer_indices: Sequence[int],
+        running_diag_c0: dict[str, Any],
+        probe_texts: Sequence[str] | None = None,
+    ) -> int:
+        """Seed `running_diag_c0` with lightweight base-language activation energy (`no_grad`).
+
+        Records `(x ** 2).sum(dim=0)` on CPU `float32` for target output-projection modules
+        (`down_proj`, `o_proj`, `w2`, `fc2`, `c_proj`, `out_proj`) across `layer_indices`,
+        strictly skipping any key already present in `running_diag_c0` (resume-safe).
+        """
+        torch = self.torch
+        layers = self.bridge.decoder_layers
+        valid_layers = sorted({int(i) for i in layer_indices if 0 <= int(i) < len(layers)})
+        if not valid_layers:
+            return 0
+
+        allowed_mod_ids: set[int] = set()
+        for li in valid_layers:
+            for sub in layers[li].modules():
+                allowed_mod_ids.add(id(sub))
+
+        target_mods: list[tuple[str, Any, int]] = []
+        for mod_name, mod in self.bridge.model.named_modules():
+            if id(mod) not in allowed_mod_ids:
+                continue
+            w = getattr(mod, "weight", None)
+            if not isinstance(w, torch.Tensor) or w.ndim != 2:
+                continue
+            p_name = f"{mod_name}.weight"
+            if not p_name.lower().endswith(_C0_SEED_PROJ_SUFFIXES):
+                continue
+            if p_name in running_diag_c0:
+                continue
+            target_mods.append((p_name, mod, int(w.shape[1])))
+
+        if not target_mods:
+            return 0
+
+        texts = list(probe_texts) if probe_texts is not None else list(_DEFAULT_BASE_C0_PROBES)
+        tokenizer = getattr(self.bridge, "tokenizer", None)
+        vocab = max(2, int(getattr(self.bridge, "vocab_size", 64)))
+        probe_seqs: list[list[int]] = []
+        for text in texts:
+            if not text or not str(text).strip():
+                continue
+            ids: list[int] = []
+            if tokenizer is not None and callable(tokenizer):
+                try:
+                    enc = tokenizer(
+                        str(text),
+                        add_special_tokens=True,
+                        truncation=True,
+                        max_length=128,
+                    )
+                    raw_ids = (
+                        enc.get("input_ids", [])
+                        if isinstance(enc, Mapping)
+                        else getattr(enc, "input_ids", [])
+                    )
+                    ids = [int(t) for t in raw_ids]
+                except Exception:
+                    ids = []
+            if len(ids) < 2:
+                raw_bytes = list(str(text).encode("utf-8"))[:128]
+                ids = [1 + (b % max(1, vocab - 1)) for b in raw_bytes]
+            ids = self.bridge._sanitize_token_ids(ids[:128])
+            if len(ids) >= 2:
+                probe_seqs.append(ids)
+
+        if not probe_seqs:
+            return 0
+
+        acc: dict[str, Any] = {}
+        handles: list[Any] = []
+
+        def _make_seed_hook(name: str, expected_in_dim: int):
+            def _hook(_mod: Any, inputs: tuple[Any, ...], _out: Any) -> None:
+                if not inputs or not isinstance(inputs[0], torch.Tensor) or inputs[0].numel() <= 0:
+                    return
+                x = inputs[0]
+                if int(x.shape[-1]) != expected_in_dim:
+                    return
+                x_flat = x.detach().to("cpu", dtype=torch.float32).reshape(-1, expected_in_dim)
+                sq = (x_flat ** 2).sum(dim=0)
+                if bool(torch.isfinite(sq).all().item()):
+                    if name in acc:
+                        acc[name].add_(sq)
+                    else:
+                        acc[name] = sq
+
+            return _hook
+
+        for p_name, mod, in_dim in target_mods:
+            handles.append(mod.register_forward_hook(_make_seed_hook(p_name, in_dim)))
+
+        dev = self._resolve_input_device()
+        use_base_only = self._can_use_chunked_lm_head()
+        forward_mod = self.bridge.model.base_model if use_base_only else self.bridge.model
+
+        try:
+            with torch.no_grad(), self._force_no_use_cache():
+                for seq in probe_seqs:
+                    input_ids = torch.tensor([seq], dtype=torch.long, device=dev)
+                    attention_mask = torch.ones_like(input_ids)
+                    with self.bridge.sequential_layer_offload(), self._amp_context(dev):
+                        _ = forward_mod(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            use_cache=False,
+                        )
+                    del input_ids, attention_mask
+        finally:
+            for h in handles:
+                h.remove()
+            self._clear_cuda_cache(dev)
+
+        seeded_count = 0
+        for p_name, vec in acc.items():
+            if p_name in running_diag_c0:
+                continue
+            if bool(torch.isfinite(vec).all().item()) and float(vec.sum().item()) > 0.0:
+                running_diag_c0[p_name] = vec.clamp(min=1e-12).contiguous()
+                seeded_count += 1
+        return seeded_count
+
     def accumulate_and_solve_layer(
         self,
         layer_index: int,
@@ -1304,6 +1449,7 @@ class TargetValueSolver:
         c_0: dict[str, Any] = {}
         diag_kk: dict[str, Any] = {}
         diag_c0: dict[str, Any] = {}
+        sum_k: dict[str, Any] = {}
         target_tok_counts: dict[str, int] = {}
         preserve_tok_counts: dict[str, int] = {}
         unaligned: set[str] = set()
@@ -1337,6 +1483,7 @@ class TargetValueSolver:
             else:
                 diag_kk[p_name] = torch.zeros((in_dim,), dtype=torch.float32)
                 diag_c0[p_name] = torch.zeros((in_dim,), dtype=torch.float32)
+                sum_k[p_name] = torch.zeros((in_dim,), dtype=torch.float32)
             target_tok_counts[p_name] = 0
             preserve_tok_counts[p_name] = 0
 
@@ -1463,6 +1610,7 @@ class TargetValueSolver:
                             s_kk[p_name].addmm_(k_t.transpose(0, 1), k_t)
                         else:
                             diag_kk[p_name].add_((k_t ** 2).sum(dim=0))
+                            sum_k[p_name].add_(k_t.sum(dim=0))
 
                         if p_pos:
                             k_p = x_bt[bi, p_pos]
@@ -1534,6 +1682,7 @@ class TargetValueSolver:
                                 s_kk[p_name].addmm_(k_e.transpose(0, 1), k_e)
                             else:
                                 diag_kk[p_name].add_((k_e ** 2).sum(dim=0))
+                                sum_k[p_name].add_(k_e.sum(dim=0))
 
                         pres_sel = is_pres_flat[routed_tok]
                         if bool(pres_sel.any().item()):
@@ -1598,13 +1747,22 @@ class TargetValueSolver:
                     else None
                 )
 
+                c0_leak_mat: Any = None
+                c0_leak_diag: Any = None
                 if exact_mode[p_name]:
-                    kk_mat = s_kk[p_name]
-                    c0_mat = c_0[p_name]
+                    kk_mat = s_kk.pop(p_name)
+                    c0_mat = c_0.pop(p_name)
                     cur_diag = torch.diagonal(kk_mat).clone()
                     diag_mean = float(cur_diag.mean().item())
                     lam = self.config.ridge_lambda * max(diag_mean, 1e-4)
-                    a_mat = kk_mat + (eff_alpha * c0_mat)
+                    if preserve_tok_counts[p_name] > 0:
+                        if eff_alpha > 0.0:
+                            kk_mat.add_(c0_mat, alpha=eff_alpha)
+                        if in_dim < 4096:
+                            c0_leak_mat = c0_mat
+                        else:
+                            c0_leak_diag = torch.diagonal(c0_mat).clone()
+                    del c0_mat
                     if prev_diag is not None and tuple(prev_diag.shape) == (in_dim,):
                         prev_f32 = prev_diag.detach().to("cpu", dtype=torch.float32)
                         prev_mean = float(prev_f32.mean().item())
@@ -1612,29 +1770,84 @@ class TargetValueSolver:
                             prev_scale = self.config.prev_macro_preserve_alpha * (
                                 max(diag_mean, 1e-4) / prev_mean
                             )
-                            a_mat.diagonal().add_(prev_f32 * prev_scale)
-                    a_mat.diagonal().add_(lam)
-                    delta_w = _solve_linear_system_safe(
-                        torch,
-                        a_mat,
-                        s_rk[p_name].transpose(0, 1),
-                    ).transpose(0, 1)
+                            kk_mat.diagonal().add_(prev_f32 * prev_scale)
+                    kk_mat.diagonal().add_(lam)
+
+                    rhs_t = s_rk.pop(p_name).transpose(0, 1)
+                    delta_w = None
+                    if in_dim >= 4096 and torch.cuda.is_available():
+                        gpu_dev = None
+                        a_gpu = None
+                        rhs_gpu = None
+                        sol_gpu = None
+                        try:
+                            best_free = -1
+                            best_idx = 0
+                            for g_idx in range(int(torch.cuda.device_count())):
+                                try:
+                                    free_b, _ = torch.cuda.mem_get_info(g_idx)
+                                except Exception:
+                                    free_b = 0
+                                if free_b > best_free:
+                                    best_free = free_b
+                                    best_idx = g_idx
+                            gpu_dev = torch.device(f"cuda:{best_idx}")
+                            a_gpu = kk_mat.to(device=gpu_dev, dtype=torch.float32)
+                            rhs_gpu = rhs_t.to(device=gpu_dev, dtype=torch.float32)
+                            sol_gpu = _solve_linear_system_safe(torch, a_gpu, rhs_gpu)
+                            delta_w_cand = sol_gpu.transpose(0, 1).to("cpu", dtype=torch.float32)
+                            if bool(torch.isfinite(delta_w_cand).all().item()):
+                                delta_w = delta_w_cand
+                        except Exception:
+                            delta_w = None
+                        finally:
+                            a_gpu = None
+                            rhs_gpu = None
+                            sol_gpu = None
+                            self._clear_cuda_cache(gpu_dev if gpu_dev is not None else "cuda")
+                    if delta_w is None:
+                        delta_w = _solve_linear_system_safe(
+                            torch,
+                            kk_mat,
+                            rhs_t,
+                        ).transpose(0, 1)
+                    del kk_mat, rhs_t
                 else:
-                    d_kk = diag_kk[p_name]
-                    d_c0 = diag_c0[p_name]
+                    d_kk = diag_kk.pop(p_name)
+                    d_c0 = diag_c0.pop(p_name)
+                    k_sum_vec = sum_k.pop(p_name)
                     cur_diag = d_kk.clone()
                     diag_mean = float(d_kk.mean().item())
-                    lam = self.config.ridge_lambda * max(diag_mean, 1e-4)
-                    denom_vec = d_kk + (eff_alpha * d_c0) + lam
+                    n_tok = max(1, target_tok_counts[p_name])
+                    trace_kk = float(d_kk.sum().item())
+                    mean_k_norm_sq = trace_kk / float(n_tok)
+                    k_mean = k_sum_vec / float(n_tok)
+                    coherence = min(
+                        1.0,
+                        max(
+                            0.0,
+                            float((k_mean ** 2).sum().item()) / max(mean_k_norm_sq, 1e-12),
+                        ),
+                    )
+                    eff_corr_n = 1.0 + float(n_tok - 1) * coherence
+                    trace_floor = eff_corr_n * mean_k_norm_sq
+                    scale_ref = max(trace_floor, diag_mean, 1e-4)
+                    lam_diag = self.config.ridge_lambda * scale_ref
+                    c0_floor = (
+                        float(d_c0.sum().item()) / float(max(1, preserve_tok_counts[p_name]))
+                        if preserve_tok_counts[p_name] > 0
+                        else 0.0
+                    )
+                    denom_vec = d_kk + trace_floor + (eff_alpha * (d_c0 + c0_floor)) + lam_diag
                     if prev_diag is not None and tuple(prev_diag.shape) == (in_dim,):
                         prev_f32 = prev_diag.detach().to("cpu", dtype=torch.float32)
                         prev_mean = float(prev_f32.mean().item())
                         if prev_mean > 0.0:
                             prev_scale = self.config.prev_macro_preserve_alpha * (
-                                max(diag_mean, 1e-4) / prev_mean
+                                scale_ref / prev_mean
                             )
                             denom_vec = denom_vec + (prev_f32 * prev_scale)
-                    delta_w = s_rk[p_name] / denom_vec.unsqueeze(0)
+                    delta_w = s_rk.pop(p_name) / denom_vec.unsqueeze(0)
 
                 delta_w = delta_w * float(step_scale)
                 w_norm = float(torch.linalg.norm(w_f32).item()) or 1.0
@@ -1649,10 +1862,19 @@ class TargetValueSolver:
 
                 leak = 0.0
                 if exact_mode[p_name] and preserve_tok_counts[p_name] > 0:
-                    c0_norm = float(torch.linalg.norm(c_0[p_name]).item())
-                    if c0_norm > 0.0 and d_norm > 0.0:
-                        proj_n = float(torch.linalg.norm(delta_w @ c_0[p_name]).item())
-                        leak = proj_n / (float(torch.linalg.norm(delta_w).item()) * c0_norm + 1e-12)
+                    if c0_leak_mat is not None:
+                        c0_norm = float(torch.linalg.norm(c0_leak_mat).item())
+                        if c0_norm > 0.0 and d_norm > 0.0:
+                            proj_n = float(torch.linalg.norm(delta_w @ c0_leak_mat).item())
+                            leak = proj_n / (float(torch.linalg.norm(delta_w).item()) * c0_norm + 1e-12)
+                        del c0_leak_mat
+                    elif c0_leak_diag is not None:
+                        c0_d_norm = float(torch.linalg.norm(c0_leak_diag).item())
+                        if c0_d_norm > 0.0 and d_norm > 0.0:
+                            proj_n = float(
+                                torch.linalg.norm(delta_w * c0_leak_diag.unsqueeze(0)).item()
+                            )
+                            leak = proj_n / (float(torch.linalg.norm(delta_w).item()) * c0_d_norm + 1e-12)
 
                 candidate_w = w_f32 + delta_w
 

@@ -369,7 +369,7 @@ class TwoStageCompilerPipeline:
             self.stage1_max_relative_delta = upd_delta
         else:
             self.stage1_max_relative_delta = float(
-                getattr(self.config, "stage1_max_relative_delta", upd_delta)
+                getattr(self.config, "stage1_max_relative_delta", 0.02)
             )
 
         if self.pipeline_config.stage2_max_relative_delta is not None:
@@ -378,7 +378,7 @@ class TwoStageCompilerPipeline:
             self.stage2_max_relative_delta = upd_delta
         else:
             self.stage2_max_relative_delta = float(
-                getattr(self.config, "stage2_max_relative_delta", upd_delta)
+                getattr(self.config, "stage2_max_relative_delta", 0.015)
             )
 
         if self.pipeline_config.anchor_stage2_on_stage1 is not None:
@@ -684,6 +684,35 @@ class TwoStageCompilerPipeline:
         self._save_checkpoint("stage0_complete")
         return report
 
+    def _ensure_base_c0_seeded(self) -> int:
+        """Lazily seed `running_diag_c0` with base-language probe activations once before editing."""
+        if (
+            not self.use_real_activations
+            or self.target_solver is None
+            or self._running_diag_c0
+        ):
+            return 0
+        zones = self.profile.topology.zones
+        seed_layers = sorted(
+            set(zones.knowledge_layers)
+            | set(zones.reasoning_thinking_layers)
+            | set(zones.conversation_style_layers)
+        )
+        if not seed_layers:
+            return 0
+        seeded = self.target_solver.seed_base_preservation_c0(
+            layer_indices=seed_layers,
+            running_diag_c0=self._running_diag_c0,
+        )
+        if seeded > 0:
+            print(
+                f"[C0-Anchor] Seeded base-language preservation C_0 for {seeded} projection(s) "
+                f"across {len(seed_layers)} layer(s).",
+                file=sys.stderr,
+                flush=True,
+            )
+        return seeded
+
     def _compile_band_real_memit(
         self,
         layer_band: Sequence[int],
@@ -947,37 +976,65 @@ class TwoStageCompilerPipeline:
         )
 
         if self.use_real_activations:
+            self._ensure_base_c0_seeded()
             eos_cfg = getattr(getattr(self.hf_bridge, "model", None), "config", None)
             eos_val = getattr(eos_cfg, "eos_token_id", None) if eos_cfg is not None else None
             if isinstance(eos_val, list) and eos_val:
                 eos_val = eos_val[0]
-            solve_cfg = self.pipeline_config.target_solve_config
-            slot_cursor = 0
-            chunk_cursor = self._ckpt_state.stage1_batches_done * solve_cfg.macro_batch_size
+            vocab_limit = int(getattr(self.hf_bridge, "vocab_size", 0) or 0)
+            eos_id = (
+                int(eos_val)
+                if isinstance(eos_val, int) and (vocab_limit <= 0 or 0 <= eos_val < vocab_limit)
+                else None
+            )
 
-            for mb_records in _iter_macro_batches(compiled_iter, solve_cfg.macro_batch_size):
-                batch_chunks = list(
-                    _iter_pretrain_chunks(
-                        sample_iter=iter(mb_records),
-                        max_tokens=solve_cfg.max_tokens,
-                        stride=solve_cfg.chunk_stride,
-                        eos_token_id=eos_val if isinstance(eos_val, int) else None,
-                        chunk_idx_offset=chunk_cursor,
+            solve_cfg = self.pipeline_config.target_solve_config
+            macro_cap = max(1, int(solve_cfg.macro_batch_size))
+            win = max(8, int(solve_cfg.max_tokens))
+            step = max(4, min(win, int(solve_cfg.chunk_stride)))
+            overlap = win - step
+            slot_cursor = 0
+            chunk_cursor = self._ckpt_state.stage1_batches_done * macro_cap
+
+            buf: list[int] = []
+            buf_uncompiled = 0
+            pending_chunks: list[SequenceTrainingItem] = []
+            pending_records = 0
+            pending_tokens = 0
+
+            def _flush_stage1_macro_batch() -> None:
+                nonlocal slot_cursor, chunk_cursor, buf_uncompiled, pending_records, pending_tokens
+                if len(buf) >= 2 and buf_uncompiled > 0:
+                    pending_chunks.append(
+                        SequenceTrainingItem(
+                            sample_id=f"pre-chunk-{chunk_cursor:06d}",
+                            token_ids=tuple(buf),
+                            loss_token_indices=None,
+                        )
                     )
-                )
-                chunk_cursor += len(batch_chunks)
-                batch_tokens = sum(len(s.token_ids) for s in mb_records)
-                self._ckpt_state.stage1_records_done += len(mb_records)
-                self._ckpt_state.stage1_tokens_processed += batch_tokens
+                    chunk_cursor += 1
+                buf.clear()
+                buf_uncompiled = 0
+
+                batch_rec_count = pending_records
+                batch_tok_count = pending_tokens
+                batch_chunks = list(pending_chunks)
+                pending_chunks.clear()
+                pending_records = 0
+                pending_tokens = 0
 
                 if not batch_chunks:
-                    continue
+                    self._ckpt_state.stage1_records_done += batch_rec_count
+                    self._ckpt_state.stage1_tokens_processed += batch_tok_count
+                    return
 
                 report.executed = True
-                self._ckpt_state.stage1_batches_done += 1
-                report.macro_batches_processed = self._ckpt_state.stage1_batches_done
-
-                for sub_chunks in _iter_macro_batches(iter(batch_chunks), solve_cfg.macro_batch_size):
+                chunk_groups = (
+                    [batch_chunks]
+                    if len(batch_chunks) <= (macro_cap + 1)
+                    else list(_iter_macro_batches(iter(batch_chunks), macro_cap))
+                )
+                for sub_chunks in chunk_groups:
                     trace_tokens = _aggregate_tokens([c.token_ids for c in sub_chunks], cap=256)
                     active_experts_map, preserved_ratio = self._trace_moe_if_needed(
                         target_layers=knowledge_layers,
@@ -1004,6 +1061,11 @@ class TwoStageCompilerPipeline:
                                 report.tensors_modified.append(m.tensor_name)
                                 self._stage_modified_history["stage1_precompile"].add(m.tensor_name)
 
+                self._ckpt_state.stage1_records_done += batch_rec_count
+                self._ckpt_state.stage1_tokens_processed += batch_tok_count
+                self._ckpt_state.stage1_batches_done += 1
+                report.macro_batches_processed = self._ckpt_state.stage1_batches_done
+
                 if (
                     self.checkpoint_every_batches > 0
                     and (self._ckpt_state.stage1_batches_done % self.checkpoint_every_batches == 0)
@@ -1011,6 +1073,35 @@ class TwoStageCompilerPipeline:
                     self._save_checkpoint(
                         f"stage1_batch_{self._ckpt_state.stage1_batches_done}"
                     )
+
+            for sample in compiled_iter:
+                if sample.token_ids:
+                    rec_toks = [int(t) for t in sample.token_ids]
+                    buf.extend(rec_toks)
+                    buf_uncompiled += len(rec_toks)
+                    if eos_id is not None and rec_toks[-1] != eos_id:
+                        buf.append(eos_id)
+                        buf_uncompiled += 1
+                    pending_tokens += len(rec_toks)
+                pending_records += 1
+
+                while len(buf) >= win:
+                    pending_chunks.append(
+                        SequenceTrainingItem(
+                            sample_id=f"pre-chunk-{chunk_cursor:06d}",
+                            token_ids=tuple(buf[:win]),
+                            loss_token_indices=None,
+                        )
+                    )
+                    chunk_cursor += 1
+                    buf = buf[step:]
+                    buf_uncompiled = max(0, len(buf) - overlap)
+
+                if len(pending_chunks) >= macro_cap:
+                    _flush_stage1_macro_batch()
+
+            if pending_chunks or (len(buf) >= 2 and buf_uncompiled > 0) or pending_records > 0:
+                _flush_stage1_macro_batch()
         else:
             trace_tokens: list[int] = []
             for sample in compiled_iter:
@@ -1174,6 +1265,7 @@ class TwoStageCompilerPipeline:
         )
 
         if self.use_real_activations:
+            self._ensure_base_c0_seeded()
             solve_cfg = self.pipeline_config.target_solve_config
             slot_cursor = 0
             prev_kept = self._ckpt_state.stage2_thinking_kept if skip_records > 0 else 0
